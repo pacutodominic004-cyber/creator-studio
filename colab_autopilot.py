@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+import glob, json, os, shutil, subprocess, sys
+
+BASE = "/content/drive/MyDrive/Studio"
+INBOX, ASSETS, EXPORTS, SCRIPTS = (f"{BASE}/{d}" for d in ("inbox", "assets", "exports", "scripts"))
+os.makedirs(EXPORTS, exist_ok=True)
+
+job_path = os.path.join(INBOX, "job.json")
+assert os.path.exists(job_path), f"Missing {job_path} — push job.json from Termux first."
+cfg = json.load(open(job_path, encoding="utf-8"))
+print(f"=== AUTOPILOT JOB: {cfg.get('output_prefix', 'Video')} ===", flush=True)
+
+# 1. Install only what is missing in this Colab VM
+try:
+    import stable_whisper, pysubs2  # noqa: F401
+except ImportError:
+    print("-> Installing stable-ts & pysubs2...", flush=True)
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "stable-ts", "pysubs2"], check=True)
+
+fc = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True).stdout
+if "Montserrat" not in fc:
+    print("-> Installing fonts & ffmpeg tools...", flush=True)
+    subprocess.run(["apt-get", "-qq", "update"], check=False)
+    subprocess.run(["apt-get", "-qq", "install", "-y", "ffmpeg", "espeak-ng", "fonts-dejavu-core", "fonts-montserrat"], check=False)
+    fc = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True).stdout
+    if "Montserrat" not in fc:
+        os.makedirs("/usr/local/share/fonts/montserrat", exist_ok=True)
+        subprocess.run([
+            "curl", "-fsSL",
+            "https://github.com/google/fonts/raw/main/ofl/montserrat/static/Montserrat-Bold.ttf",
+            "-o", "/usr/local/share/fonts/montserrat/Montserrat-Bold.ttf"
+        ], check=False)
+    subprocess.run(["fc-cache", "-f"], check=False)
+
+import torch, stable_whisper
+dev = "cuda" if torch.cuda.is_available() else "cpu"
+print(f"-> Compute device: {dev.upper()}", flush=True)
+
+audio_fn = cfg.get("audio_filename", "AUTO")
+if audio_fn.upper() == "AUTO":
+    wavs = sorted(glob.glob(f"{INBOX}/*.wav"), key=os.path.getmtime, reverse=True)
+    assert wavs, f"No .wav found in {INBOX}"
+    wav_path = wavs[0]
+else:
+    wav_path = os.path.join(INBOX, audio_fn)
+
+prefix = cfg["output_prefix"]
+lyr_path = os.path.join(INBOX, cfg.get("lyrics_filename", "lyrics.txt"))
+w_model = cfg.get("whisper_model", "large-v3-turbo")
+
+# 2. Forced alignment with stable-ts
+print(f"-> Aligning {os.path.basename(wav_path)} ({w_model})...", flush=True)
+model = stable_whisper.load_model(w_model, device=dev)
+if os.path.exists(lyr_path) and open(lyr_path, encoding="utf-8").read().strip():
+    raw_txt = open(lyr_path, encoding="utf-8").read().strip()
+    try:
+        res = model.align(wav_path, raw_txt, language="en", original_split=True)
+    except TypeError:
+        res = model.align(wav_path, raw_txt, language="en")
+else:
+    res = model.transcribe(wav_path, language="en")
+
+raw_srt = f"/content/{prefix}_raw.srt"
+out_ass = os.path.join(EXPORTS, f"{prefix}_styled.ass")
+out_srt = os.path.join(EXPORTS, f"{prefix}.srt")
+res.to_srt_vtt(raw_srt, word_level=False)
+
+# 3. Style ASS via ~/studio/scripts/style_ass.py
+styler = os.path.join(SCRIPTS, "style_ass.py")
+assert os.path.exists(styler), f"Missing {styler}"
+s_out = subprocess.run([
+    sys.executable, styler, "-i", raw_srt, "-o", out_ass,
+    "--preset", cfg.get("layout_preset", "sky_window"),
+    "--cx", str(cfg.get("sky_cx", 960)),
+    "--cy", str(cfg.get("sky_cy", 235)),
+    "--font", cfg.get("font", "Montserrat"),
+    "--font_size", str(cfg.get("font_size", 68)),
+    "--max_chars", str(cfg.get("max_chars", 32)),
+    "--title_text", cfg.get("intro_title", ""),
+    "--subtitle_text", cfg.get("intro_subtitle", "LYRICS"),
+    "--title_start", str(cfg.get("intro_start", 0.1)),
+    "--title_end", str(cfg.get("intro_end", 2.3)),
+    "--export_srt", out_srt,
+], capture_output=True, text=True, check=True)
+print(s_out.stdout.strip(), flush=True)
+
+segs = res.segments
+print("-> Sync check (first 5 & last 3 lines):", flush=True)
+for s in segs[:5] + (segs[-3:] if len(segs) > 5 else []):
+    print(f"   {s.start:6.2f}s -> {s.end:6.2f}s | {s.text.strip()}", flush=True)
+
+# 4. 1080p T4 GPU Render (Pure Gold Mono Waveform + Progress Bar + Burned ASS)
+bg_path = os.path.join(ASSETS, cfg["bg_video_filename"])
+out_mp4 = os.path.join(EXPORTS, cfg.get("output_name", f"{prefix}_1080p_Lyrics.mp4"))
+assert os.path.exists(bg_path), f"Missing loop: {bg_path}"
+shutil.copy2(out_ass, "/content/active_subs.ass")
+
+dur = float(subprocess.check_output(
+    ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+     "-of", "default=noprint_wrappers=1:nokey=1", wav_path], text=True).strip())
+fin = float(cfg.get("fade_in_sec", 0.8))
+fout_d = float(cfg.get("fade_out_sec", 2.4))
+fout = max(0.0, dur - fout_d)
+
+pal = {
+    "candlelight_gold": (0.96, 0.75, 0.42, "0xF2BA68"),
+    "champagne_ivory":  (0.95, 0.92, 0.86, "0xF2EBDC"),
+    "teal_moonlight":   (0.45, 0.86, 0.84, "0x73DBD6"),
+}
+rr, gg, bb, bar_hex = pal.get(cfg.get("waveform_style", "candlelight_gold"), pal["candlelight_gold"])
+
+inputs = ["-stream_loop", "-1", "-i", bg_path, "-i", wav_path]
+fc = ["[0:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1"
+      + (",vignette=PI/5" if cfg.get("enable_vignette", False) else "") + "[v0]"]
+
+if cfg.get("enable_gold_waveform", True):
+    fc.append(f"[1:a]aformat=channel_layouts=mono,showwaves=s=1600x76:mode=cline:scale=sqrt:draw=full:rate=24:colors=white,format=rgba,colorchannelmixer=rr={rr}:gg={gg}:bb={bb}:aa=0.88[wv]")
+    fc.append("[v0][wv]overlay=(W-w)/2:H-90:format=auto:shortest=1[v1]")
+else:
+    fc.append("[v0]null[v1]")
+
+if cfg.get("enable_progress_bar", True):
+    inputs += ["-f", "lavfi", "-i", f"color=c={bar_hex}:s=1920x4:r=24,format=rgba,colorchannelmixer=aa=0.78"]
+    fc.append(f"[v1][2:v]overlay=x='-1920+1920*t/{dur:.3f}':y=H-4:shortest=1[v2]")
+else:
+    fc.append("[v1]null[v2]")
+
+fc.append(f"[v2]fade=t=in:st=0:d={fin},ass=/content/active_subs.ass,fade=t=out:st={fout:.2f}:d={fout_d},format=yuv420p[v]")
+base = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"] + inputs + [
+    "-filter_complex", ";".join(fc), "-map", "[v]", "-map", "1:a",
+    "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-shortest", "-movflags", "+faststart"
+]
+
+print(f"-> Rendering {dur:.1f}s 1080p MP4 on GPU...", flush=True)
+nv = subprocess.run(base + ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-g", "48", out_mp4], capture_output=True, text=True)
+if nv.returncode != 0:
+    print("-> NVENC unavailable, encoding with libx264...", flush=True)
+    subprocess.run(base + ["-c:v", "libx264", "-profile:v", "high", "-level", "4.1", "-g", "48", "-crf", "18", "-preset", "veryfast", out_mp4], check=True)
+
+sz = os.path.getsize(out_mp4) / 1e6
+assert sz > 1.0, "Output MP4 looks too small!"
+print(f"=== AUTOPILOT COMPLETE! {sz:.1f} MB -> {out_mp4} ===", flush=True)
