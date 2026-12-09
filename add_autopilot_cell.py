@@ -2,7 +2,7 @@ import json, os, shutil
 
 AUTO_CELL = r'''#@title ⚡ ONE-TAP AUTOPILOT (Zero-Popup Rclone + Demucs Sync + 1080p T4 + Auto-Disconnect)
 auto_disconnect_t4 = True #@param {type:"boolean"}
-import os, runpy, subprocess, time
+import base64, os, runpy, subprocess, time
 from google.colab import runtime, userdata
 
 use_rclone = False
@@ -12,9 +12,12 @@ except Exception:
     rc = None
 
 if rc and rc.strip():
+    raw = rc.strip()
+    if not raw.startswith('['):
+        raw = base64.b64decode(''.join(raw.split())).decode('utf-8')
     os.makedirs('/root/.config/rclone', exist_ok=True)
     with open('/root/.config/rclone/rclone.conf', 'w') as f:
-        f.write(rc.strip() + '\n')
+        f.write(raw.strip() + '\n')
     os.chmod('/root/.config/rclone/rclone.conf', 0o600)
     if subprocess.run(['which', 'rclone'], capture_output=True).returncode != 0:
         print('-> Installing rclone...', flush=True)
@@ -26,7 +29,8 @@ if rc and rc.strip():
         use_rclone = True
         print('OK: Connected to Google Drive via RCLONE_CONF (zero popups!)', flush=True)
     else:
-        print('Note: RCLONE_CONF expired or missing remote — falling back to drive.mount.', flush=True)
+        print('Note: RCLONE_CONF failed — falling back to drive.mount.', flush=True)
+        print(chk.stderr.strip()[:250], flush=True)
 
 if use_rclone:
     os.environ['STUDIO_MODE'] = 'rclone'
@@ -48,7 +52,7 @@ if auto_disconnect_t4:
 
 nb_path = os.path.expanduser("~/studio/scripts/Master_Creator_Studio.ipynb")
 os.makedirs(os.path.expanduser("~/studio/tmp"), exist_ok=True)
-shutil.copy2(nb_path, os.path.expanduser("~/studio/tmp/Master_Creator_Studio.pre_v2.ipynb"))
+shutil.copy2(nb_path, os.path.expanduser("~/studio/tmp/Master_Creator_Studio.pre_b64.ipynb"))
 nb = json.load(open(nb_path, encoding="utf-8"))
 ls = AUTO_CELL.splitlines()
 src = [l + "\n" for l in ls[:-1]] + [ls[-1]]
@@ -60,4 +64,4 @@ else:
     cells.insert(0, cell_obj)
 nb["cells"] = cells
 json.dump(nb, open(nb_path, "w", encoding="utf-8"), indent=1)
-print("Patched Cell #0 for zero-popup Rclone Autopilot!")
+print("Patched Cell #0 with Base64 RCLONE_CONF decoder!")
