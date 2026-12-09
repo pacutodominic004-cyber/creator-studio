@@ -75,7 +75,7 @@ while true; do
     5) rclone copy "$STUDIO/inbox" gdrive:Studio/inbox --progress; rclone copy "$STUDIO/assets" gdrive:Studio/assets --progress; read -p "Press Enter..." ;;
     6) rclone copy gdrive:Studio/exports "$EXPORT_DL" --progress; rclone copy gdrive:Studio/carousels "$EXPORT_DL/Carousels" --progress; read -p "Press Enter..." ;;
     7) rclone sync "$STUDIO/scripts" gdrive:Studio/scripts --progress
-       [ -d "$STUDIO/scripts/.git" ] && (cd "$STUDIO/scripts" && git add . && git commit -m "update $(date +%Y-%m-%d_%H:%M)" && git push) || echo "Drive synced."
+       [ -d "$STUDIO/scripts/.git" ] && (cd "$STUDIO/scripts" && git add . && git commit -m "update $(date +%Y-%m-%d_%H:%M)" && git pull --rebase && git push) || echo "Drive synced."
        read -p "Press Enter..." ;;
     8) [ -f "$STUDIO/scripts/run_radar.py" ] && python "$STUDIO/scripts/run_radar.py" || echo "Run Block 4 first."; read -p "Press Enter..." ;;
     9) tmux new-session -A -s studio ;;

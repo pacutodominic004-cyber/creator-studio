@@ -1,4 +1,19 @@
+# --- Philosophy, Psychology & Narrative Video Essays ---
+Video Essays | https://www.youtube.com/@PursuitofWonder/videos
+Video Essays | https://www.youtube.com/@ApertureThinking/videos
+
+# --- Visual Explainers, Systems & Mini-Docs ---
+Visual Explainers | https://www.youtube.com/@fern-tv/videos
+Visual Explainers | https://www.youtube.com/@PolyMatter/videos
+Visual Explainers | https://www.youtube.com/@ColdFusion/videos
+Visual Explainers | https://www.youtube.com/@johnnyharris/videos
+
+# --- Science, Biology & Human Health Explainers ---
+Science & Health | https://www.youtube.com/@kurzgesagt/videos
+Science & Health | https://www.youtube.com/@veritasium/videos
+Science & Health | https://www.youtube.com/@theanatomylab/videos
+Science & Health | https://www.youtube.com/@realscience/videos
+
+# --- Music & Lyric Videos ---
 Music & Lyric Videos | https://www.youtube.com/@7clouds/videos
 Music & Lyric Videos | https://www.youtube.com/@ShadowMusic/videos
-Explainers & Self-Improvement | https://www.youtube.com/@ImprovementPill/videos
-Health & Longevity | https://www.youtube.com/@hubermanlab/videos
