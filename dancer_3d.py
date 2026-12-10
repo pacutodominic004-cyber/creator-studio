@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import glob, json, math, os, shutil, subprocess, sys
 import numpy as np
+import soundfile as sf
 
 BLENDER_DIR = "/content/blender"
 BLENDER_BIN = os.path.join(BLENDER_DIR, "blender")
@@ -9,8 +10,9 @@ def ensure_blender():
     if os.path.exists(BLENDER_BIN):
         return BLENDER_BIN
     print("-> Installing Blender 4.2 LTS headless + libs...", flush=True)
-    subprocess.run("apt-get -qq update && apt-get -qq install -y libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libxkbcommon0 libsm6", shell=True, check=False)
-    for ver in ("4.2.10", "4.2.8", "4.2.5", "4.2.3", "4.2.0"):
+    subprocess.run("apt-get -qq update && apt-get -qq install -y libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 libx11-6 libxext6 libice6 libxkbcommon0 libsm6", shell=True, check=False)
+    subprocess.run("apt-get -qq install -y libglu1-mesa || true", shell=True, check=False)
+    for ver in ("4.2.10", "4.2.8", "4.2.4", "4.2.0"):
         url = f"https://download.blender.org/release/Blender4.2/blender-{ver}-linux-x64.tar.xz"
         tgz = "/content/blender.tar.xz"
         r = subprocess.run(["curl", "-fsSL", url, "-o", tgz])
@@ -18,26 +20,30 @@ def ensure_blender():
             os.makedirs(BLENDER_DIR, exist_ok=True)
             subprocess.run(["tar", "-xf", tgz, "-C", BLENDER_DIR, "--strip-components=1"], check=True)
             os.remove(tgz)
+            print(f"-> Blender {ver} ready!", flush=True)
             return BLENDER_BIN
     raise RuntimeError("Could not download Blender 4.2 LTS")
 
+def load_mono(path):
+    data, sr = sf.read(path, dtype="float32", always_2d=True)
+    return data.mean(axis=1), sr
+
 def analyze_groove(drums_wav, bass_wav, fallback_wav, dur, fixed_bpm=0.0):
-    try:
-        import librosa
-    except ImportError:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "librosa"], check=True)
-        import librosa
-    src = drums_wav if os.path.exists(drums_wav) else fallback_wav
-    y, sr = librosa.load(src, sr=22050, mono=True)
+    src = drums_wav if (drums_wav and os.path.exists(drums_wav)) else fallback_wav
+    y, sr = load_mono(src)
     if fixed_bpm and fixed_bpm > 40:
         bpm = float(fixed_bpm)
     else:
-        tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
-        bpm = float(np.atleast_1d(tempo)[0])
-        while bpm > 135.0: bpm /= 2.0
-        while bpm < 65.0: bpm *= 2.0
-    if os.path.exists(bass_wav):
-        yb, _ = librosa.load(bass_wav, sr=22050, mono=True)
+        try:
+            import librosa
+            tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
+            bpm = float(np.atleast_1d(tempo)[0])
+            while bpm > 135.0: bpm /= 2.0
+            while bpm < 65.0: bpm *= 2.0
+        except Exception:
+            bpm = 95.0
+    if bass_wav and os.path.exists(bass_wav):
+        yb, _ = load_mono(bass_wav)
         n = min(len(y), len(yb))
         y_mix = y[:n] * 0.65 + yb[:n] * 0.35
     else:
@@ -78,8 +84,15 @@ def build_dancer_overlay(rig_dir, scripts_dir, drums_wav, bass_wav, fallback_wav
         slug = os.path.splitext(os.path.basename(fbx))[0]
         fdir, mov = os.path.join(work, f"png_{slug}"), os.path.join(work, f"{slug}.mov")
         print(f"-> Blender rendering {os.path.basename(fbx)} @ {bpm:.1f} BPM ({w}x{h})...", flush=True)
-        subprocess.run([blender, "-b", "--python-exit-code", "1", "--python", renderer, "--",
-                        fbx, fdir, f"{bpm:.3f}", palette, str(w), str(h), str(samples)], check=True)
+        res = subprocess.run([blender, "-b", "--python-exit-code", "1", "--python", renderer, "--",
+                              fbx, fdir, f"{bpm:.3f}", palette, str(w), str(h), str(samples)],
+                             capture_output=True, text=True)
+        for ln in (res.stdout or "").splitlines():
+            if ln.startswith("-> ") or "Error" in ln or "Traceback" in ln:
+                print(ln, flush=True)
+        if res.returncode != 0:
+            print((res.stderr or res.stdout)[-1200:], flush=True)
+            raise RuntimeError(f"Blender exited {res.returncode} on {os.path.basename(fbx)}")
         meta = json.load(open(os.path.join(fdir, "meta.json")))
         subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
                         "-framerate", "24", "-i", os.path.join(fdir, "f_%04d.png"),

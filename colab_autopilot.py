@@ -132,7 +132,9 @@ if cfg.get("enable_3d_dancer", False):
     json.dump({"rig_dir": os.path.join(ASSETS, cfg.get("dancer_folder", "3d_dancer")), "scripts_dir": SCRIPTS,
                "drums": stems_map.get("drums", ""), "bass": stems_map.get("bass", ""),
                "wav": wav_path, "dur": dur, "out_mov": dancer_mov, "cfg": cfg}, open(d_cfg, "w"))
-    subprocess.run([sys.executable, os.path.join(SCRIPTS, "dancer_3d.py"), d_cfg], check=True)
+    _p = subprocess.Popen([sys.executable, "-u", os.path.join(SCRIPTS, "dancer_3d.py"), d_cfg], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for _ln in _p.stdout: print(_ln, end="", flush=True)
+    if _p.wait() != 0: raise subprocess.CalledProcessError(_p.returncode, _p.args)
 
 fin, fout_d = float(cfg.get("fade_in_sec", 0.8)), float(cfg.get("fade_out_sec", 2.4))
 fout = max(0.0, dur - fout_d)
