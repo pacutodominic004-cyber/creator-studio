@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """
-Unified FB Studio GPU Engine (Colab T4)
-Aligned with ~/studio/scripts & Master_Creator_Studio.ipynb:
-- Photorealistic 5-step visuals via RealVisXL_V5.0_Lightning (FP16)
-- Neural voiceovers via Kokoro-82M (am_michael, am_adam, af_heart, af_bella, bm_george, bf_emma)
+Unified FB Studio GPU Engine (Colab T4 — Python 3.13 Compatible + Zero-Popup Rclone)
+- 5-step photorealistic visuals via RealVisXL_V5.0_Lightning (FP16)
+- Neural voiceovers via Kokoro-ONNX (Kokoro-82M v1.0, full Python 3.13 support)
 - Circular ringed avatar badge + verified author pill (Dominic Pacuto | @pacutodominic)
-- T4 NVENC hardware-accelerated 9:16 Reel rendering with -14 LUFS loudness normalization
+- Direct rclone sync with gdrive:Studio/ (zero Drive OAuth popups, zero FUSE lag)
 """
-import argparse, json, os, shutil, subprocess, time
+import argparse, json, os, re, shutil, subprocess, time
 import numpy as np
 import soundfile as sf
 import torch
@@ -54,7 +53,12 @@ NEG_PROMPT = (
     "deformed, cartoonish, oversaturated, cluttered busy background, collage, split screen"
 )
 
-KOKORO_PIPELINES = {}
+KOKORO_MODEL_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx"
+KOKORO_VOICES_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
+KOKORO_INSTANCE = None
+
+def rclone_run(args, check=True):
+    return subprocess.run(["rclone"] + args, capture_output=True, text=True, check=check)
 
 def load_font(size, bold=False):
     candidates = (
@@ -118,29 +122,59 @@ def load_gpu_pipeline():
     print("[GPU] RealVisXL Lightning hot in VRAM (~4s/image).")
     return pipe
 
+def get_kokoro():
+    global KOKORO_INSTANCE
+    if KOKORO_INSTANCE is not None:
+        return KOKORO_INSTANCE
+
+    from kokoro_onnx import Kokoro
+    mdir = "/content/kokoro_models"
+    os.makedirs(mdir, exist_ok=True)
+    model_p = os.path.join(mdir, "kokoro-v1.0.onnx")
+    voices_p = os.path.join(mdir, "voices-v1.0.bin")
+
+    if not os.path.exists(model_p):
+        print("[KOKORO] Downloading kokoro-v1.0.onnx (fast Colab link)...")
+        subprocess.run(["curl", "-sSL", "-o", model_p, KOKORO_MODEL_URL], check=True)
+    if not os.path.exists(voices_p):
+        print("[KOKORO] Downloading voices-v1.0.bin...")
+        subprocess.run(["curl", "-sSL", "-o", voices_p, KOKORO_VOICES_URL], check=True)
+
+    KOKORO_INSTANCE = Kokoro(model_p, voices_p)
+    print("[KOKORO] Kokoro-ONNX (82M v1.0) ready.")
+    return KOKORO_INSTANCE
+
+def split_sentences(text, max_len=320):
+    parts = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
+    chunks, cur = [], ""
+    for p in parts:
+        if len(cur) + len(p) + 1 <= max_len:
+            cur = (cur + " " + p).strip()
+        else:
+            if cur:
+                chunks.append(cur)
+            cur = p
+    if cur:
+        chunks.append(cur)
+    return chunks or [text.strip()]
+
 def generate_kokoro_audio(script_text, out_wav, voice="am_michael", speed=1.0):
-    from kokoro import KPipeline
-    lang = "b" if voice.startswith("b") else "a"
-    if lang not in KOKORO_PIPELINES:
-        print(f"[KOKORO] Loading Kokoro-82M pipeline (lang={lang})...")
-        KOKORO_PIPELINES[lang] = KPipeline(lang_code=lang)
-
+    kokoro = get_kokoro()
+    lang = "en-gb" if voice.startswith("b") else "en-us"
     t0 = time.time()
-    pipe = KOKORO_PIPELINES[lang]
-    chunks = []
-    for _, _, audio in pipe(script_text.strip(), voice=voice, speed=float(speed)):
-        arr = audio.detach().cpu().numpy() if hasattr(audio, "detach") else np.asarray(audio)
-        chunks.append(arr.astype(np.float32))
 
-    if not chunks:
-        raise RuntimeError("Kokoro-82M produced empty audio.")
+    segments = []
+    sr = 24000
+    for chunk in split_sentences(script_text):
+        samples, sr = kokoro.create(chunk, voice=voice, speed=float(speed), lang=lang)
+        segments.append(np.asarray(samples, dtype=np.float32))
+        segments.append(np.zeros(int(sr * 0.18), dtype=np.float32))
 
-    full_audio = np.concatenate(chunks)
-    # Add 0.45s natural breathing tail so Reel doesn't cut abruptly
-    tail = np.zeros(int(24000 * 0.45), dtype=np.float32)
-    full_audio = np.concatenate([full_audio, tail])
-    sf.write(out_wav, full_audio, 24000)
-    dur = len(full_audio) / 24000.0
+    # Add clean 0.35s ending tail
+    segments.append(np.zeros(int(sr * 0.35), dtype=np.float32))
+    full_audio = np.concatenate(segments)
+    sf.write(out_wav, full_audio, sr)
+    dur = len(full_audio) / float(sr)
     print(f"  [KOKORO] Voiced {dur:.2f}s ({voice} @ {speed}x) in {time.time() - t0:.1f}s")
     return dur
 
@@ -164,19 +198,18 @@ def generate_visual(pipe, topic, vibe, is_reel=False, seed=None):
     print(f"  [IMG] Rendered {gw}x{gh} in {time.time() - t0:.1f}s -> {tw}x{th}")
     return img.resize((tw, th), Image.Resampling.LANCZOS)
 
-def find_avatar(studio_root):
-    candidates = [
-        os.path.join(studio_root, "assets", "avatar_ring.png"),
-        "/content/drive/MyDrive/FB_Studio/brand/avatar_ring.png",
-    ]
-    return next((p for p in candidates if os.path.exists(p)), None)
+def sync_avatar(remote, local_avatar):
+    for src in [f"{remote}Studio/assets/avatar_ring.png", f"{remote}FB_Studio/brand/avatar_ring.png"]:
+        res = rclone_run(["copyto", src, local_avatar], check=False)
+        if res.returncode == 0 and os.path.exists(local_avatar):
+            return local_avatar
+    return local_avatar if os.path.exists(local_avatar) else None
 
 def compose_branded_card(bg_img, avatar_path, headline, subline="", brand_name="Dominic Pacuto",
                          handle="@pacutodominic", step_tag="", is_reel=False):
     W, H = bg_img.size
     base = bg_img.convert("RGBA")
 
-    # Smooth top & bottom scrims for crisp readability without dulling the scene
     grad = np.zeros((H, W), dtype=np.uint8)
     top_h = int(H * 0.22)
     bot_h = int(H * (0.48 if is_reel else 0.50))
@@ -188,7 +221,6 @@ def compose_branded_card(bg_img, avatar_path, headline, subline="", brand_name="
     composed = Image.alpha_composite(base, scrim)
     draw = ImageDraw.Draw(composed)
 
-    # Circular ringed avatar + verified author pill at top-left
     av_size = 114 if not is_reel else 124
     pad_x = 64
     av_y = 68 if not is_reel else 150
@@ -263,7 +295,6 @@ def detect_video_encoder():
     return ["-c:v", "libx264", "-preset", "fast", "-crf", "21"]
 
 def render_reel_from_scenes(scene_images, out_mp4, total_duration, audio_wav=None):
-    """Animates 1..N 1080x1920 cards with smooth Ken Burns zoom + Kokoro audio (-14 LUFS) using NVENC."""
     work = f"/tmp/fb_reel_{int(time.time() * 1000)}"
     os.makedirs(work, exist_ok=True)
     enc = detect_video_encoder()
@@ -276,7 +307,6 @@ def render_reel_from_scenes(scene_images, out_mp4, total_duration, audio_wav=Non
     with open(concat_file, "w") as cf:
         for i, img_p in enumerate(scene_images, 1):
             clip = os.path.join(work, f"clip_{i:02d}.mp4")
-            # Alternate subtle zoom-in and zoom-out for dynamic pacing
             if i % 2 == 1:
                 zp = f"scale=1296:2304,zoompan=z='min(zoom+0.0005,1.10)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames_per}:s=1080x1920:fps=30,format=yuv420p"
             else:
@@ -305,19 +335,25 @@ def render_reel_from_scenes(scene_images, out_mp4, total_duration, audio_wav=Non
 
     shutil.rmtree(work, ignore_errors=True)
 
-def process_job(pipe, job_path, studio_root):
-    with open(job_path, encoding="utf-8") as f:
+def process_job(pipe, job_name, remote, work_root):
+    pending_remote = f"{remote}Studio/fb_studio/jobs/pending/{job_name}"
+    done_remote = f"{remote}Studio/fb_studio/jobs/done/{job_name}"
+    local_job = os.path.join(work_root, "pending", job_name)
+    os.makedirs(os.path.dirname(local_job), exist_ok=True)
+    rclone_run(["copyto", pending_remote, local_job])
+
+    with open(local_job, encoding="utf-8") as f:
         job = json.load(f)
 
     jid = job["id"]
-    fmt = job.get("format", "reel_kokoro")   # reel_kokoro | reel_silent | post | carousel
+    fmt = job.get("format", "reel_kokoro")
     vibe = job.get("vibe", "dark_luxury")
     brand = job.get("brand_name", "Dominic Pacuto")
     handle = job.get("handle", "@pacutodominic")
-    avatar_path = find_avatar(studio_root)
+    avatar_path = sync_avatar(remote, os.path.join(work_root, "avatar_ring.png"))
 
-    fb_root = os.path.join(studio_root, "fb_studio")
-    out_dir = os.path.join(fb_root, "outputs", "ready", jid)
+    out_dir = os.path.join(work_root, "ready", jid)
+    shutil.rmtree(out_dir, ignore_errors=True)
     os.makedirs(out_dir, exist_ok=True)
     print(f"\n=== PROCESSING JOB: {jid} ({fmt} | vibe={vibe}) ===")
 
@@ -330,9 +366,7 @@ def process_job(pipe, job_path, studio_root):
                 bg, avatar_path, sl["headline"], sl.get("subline", ""),
                 brand_name=brand, handle=handle, step_tag=f"{i:02d} / {total:02d}", is_reel=False
             )
-            out_img = os.path.join(out_dir, f"{jid}_slide_{i:02d}.jpg")
-            card.save(out_img, "JPEG", quality=95, subsampling=0, optimize=True)
-            print(f"  [SAVED] {out_img}")
+            card.save(os.path.join(out_dir, f"{jid}_slide_{i:02d}.jpg"), "JPEG", quality=95, subsampling=0, optimize=True)
 
     elif fmt == "reel_kokoro":
         voice = job.get("voice", "am_michael")
@@ -362,11 +396,9 @@ def process_job(pipe, job_path, studio_root):
         out_mp4 = os.path.join(out_dir, f"{jid}_kokoro_reel.mp4")
         print(f"  [VIDEO] Rendering {total_dur:.1f}s Kokoro Reel ({total_s} scenes, NVENC)...")
         render_reel_from_scenes(scene_files, out_mp4, total_dur, audio_wav=wav_path)
-        # Keep cover image + mp4 + caption clean for gallery staging
         shutil.copy2(scene_files[0], os.path.join(out_dir, f"{jid}_cover.jpg"))
         for sf_p in scene_files:
             os.remove(sf_p)
-        print(f"  [SAVED] {out_mp4}")
 
     elif fmt in ("reel", "reel_silent"):
         bg = generate_visual(pipe, job["visual_prompt"], vibe, is_reel=True)
@@ -378,61 +410,56 @@ def process_job(pipe, job_path, studio_root):
         card.save(out_img, "JPEG", quality=95, subsampling=0, optimize=True)
         out_mp4 = os.path.join(out_dir, f"{jid}_reel.mp4")
         render_reel_from_scenes([out_img], out_mp4, float(job.get("duration", 7)), audio_wav=None)
-        print(f"  [SAVED] {out_mp4}")
 
-    else:  # post
+    else:
         bg = generate_visual(pipe, job["visual_prompt"], vibe, is_reel=False)
         card = compose_branded_card(
             bg, avatar_path, job.get("headline", ""), job.get("subline", ""),
             brand_name=brand, handle=handle, is_reel=False
         )
-        out_img = os.path.join(out_dir, f"{jid}.jpg")
-        card.save(out_img, "JPEG", quality=95, subsampling=0, optimize=True)
-        print(f"  [SAVED] {out_img}")
+        card.save(os.path.join(out_dir, f"{jid}.jpg"), "JPEG", quality=95, subsampling=0, optimize=True)
 
     if job.get("caption"):
         with open(os.path.join(out_dir, "caption.txt"), "w", encoding="utf-8") as cf:
             cf.write(job["caption"].strip() + "\n")
 
-    done_dir = os.path.join(fb_root, "jobs", "done")
-    os.makedirs(done_dir, exist_ok=True)
-    shutil.move(job_path, os.path.join(done_dir, os.path.basename(job_path)))
-    print(f"=== COMPLETE: {jid} -> Run 'fbpull' in Termux! ===")
+    # Upload finished outputs & mark job done via rclone (zero FUSE lag)
+    rclone_run(["copy", out_dir, f"{remote}Studio/fb_studio/outputs/ready/{jid}"])
+    rclone_run(["moveto", pending_remote, done_remote])
+    shutil.rmtree(out_dir, ignore_errors=True)
+    os.remove(local_job)
+    print(f"=== COMPLETE: {jid} -> Uploaded to Drive! Run 'fbpull' in Termux! ===")
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--studio-root", default="/content/drive/MyDrive/Studio")
+    ap.add_argument("--remote", default="gdrive:")
     ap.add_argument("--watch", action="store_true")
-    ap.add_argument("--interval", type=int, default=4)
+    ap.add_argument("--interval", type=int, default=5)
     args = ap.parse_args()
 
-    pending_dir = os.path.join(args.studio_root, "fb_studio", "jobs", "pending")
-    os.makedirs(pending_dir, exist_ok=True)
+    work_root = "/content/fb_work"
+    os.makedirs(work_root, exist_ok=True)
+
     pipe = load_gpu_pipeline()
+    get_kokoro()
+    sync_avatar(args.remote, os.path.join(work_root, "avatar_ring.png"))
 
-    # Pre-warm default Kokoro-82M English pipeline so first Reel starts instantly
-    try:
-        from kokoro import KPipeline
-        KOKORO_PIPELINES["a"] = KPipeline(lang_code="a")
-        print("[KOKORO] Kokoro-82M pre-warmed and ready (am_michael / am_adam / af_heart).")
-    except Exception as e:
-        print(f"[WARN] Kokoro pre-warm skipped: {e}")
+    pending_dir = f"{args.remote}Studio/fb_studio/jobs/pending"
+    print(f"[WATCH] Zero-Popup Rclone polling active: {pending_dir}")
 
-    print(f"[WATCH] Listening for Termux jobs in: {pending_dir}")
     while True:
-        jobs = sorted(
-            os.path.join(pending_dir, f)
-            for f in os.listdir(pending_dir)
-            if f.endswith(".json")
-        )
-        for jp in jobs:
+        res = rclone_run(["lsf", pending_dir, "--include", "*.json"], check=False)
+        jobs = sorted(f.strip() for f in res.stdout.splitlines() if f.strip().endswith(".json"))
+        for job_name in jobs:
             try:
-                process_job(pipe, jp, args.studio_root)
+                process_job(pipe, job_name, args.remote, work_root)
             except Exception as e:
-                print(f"[ERROR] {jp}: {e}")
-                err_dir = os.path.join(args.studio_root, "fb_studio", "jobs", "failed")
-                os.makedirs(err_dir, exist_ok=True)
-                shutil.move(jp, os.path.join(err_dir, os.path.basename(jp)))
+                print(f"[ERROR] {job_name}: {e}")
+                rclone_run([
+                    "moveto",
+                    f"{pending_dir}/{job_name}",
+                    f"{args.remote}Studio/fb_studio/jobs/failed/{job_name}",
+                ], check=False)
 
         if not args.watch:
             break
