@@ -1,88 +1,242 @@
 #!/usr/bin/env python3
-import argparse, os, re, textwrap, pysubs2
+import argparse, json, os, re
 
-def hex_ass(h, a="00"):
-    h = h.strip().lstrip("#")
-    return f"&H{a}{h[4:6]}{h[2:4]}{h[0:2]}".upper()
+PALETTES = {
+    "candlelight_gold": {
+        "active":  "&H0075CCFF",
+        "unsung":  "&H66DCE6F0",
+        "outline": "&H50080A10",
+        "prev":    "&H94C8D0DA",
+        "next":    "&HAAB4BEC8",
+        "title":   "&H0082D4FF",
+    },
+    "champagne_ivory": {
+        "active":  "&H00FFFFFF",
+        "unsung":  "&H6AD6D0C6",
+        "outline": "&H5008080A",
+        "prev":    "&H94D2CCC2",
+        "next":    "&HAABEB8AE",
+        "title":   "&H00F2EBDC",
+    },
+    "teal_moonlight": {
+        "active":  "&H00E8E268",
+        "unsung":  "&H66DCE8E8",
+        "outline": "&H50060E10",
+        "prev":    "&H94BCD6D6",
+        "next":    "&HAAA2C0C0",
+        "title":   "&H00DCD673",
+    },
+}
 
-def ts(ms):
-    cs = int(round(max(0, ms) / 10.0))
-    hh, r = divmod(cs, 360000); mm, r = divmod(r, 6000); ss, cc = divmod(r, 100)
-    return f"{hh}:{mm:02d}:{ss:02d}.{cc:02d}"
+def ass_t(sec):
+    sec = max(0.0, float(sec))
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = int(sec % 60)
+    cs = int(round((sec - int(sec)) * 100))
+    if cs >= 100:
+        s += 1; cs = 0
+    if s >= 60:
+        m += 1; s = 0
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
-def clean_wrap(txt, lim):
-    t = re.sub(r"\{[^}]*\}", "", txt).replace("\\N", " ").replace("\n", " ")
-    t = re.sub(r"\s+", " ", t).strip()
-    if not t or len(t) <= lim:
-        return t
-    n = (len(t) + lim - 1) // lim
-    w = max(14, min(lim, (len(t) + n - 1) // n + 1))
-    return r"\N".join(textwrap.wrap(t, width=w))
+def srt_t(sec):
+    sec = max(0.0, float(sec))
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = int(sec % 60)
+    ms = int(round((sec - int(sec)) * 1000))
+    if ms >= 1000:
+        s += 1; ms = 0
+    if s >= 60:
+        m += 1; s = 0
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
-ap = argparse.ArgumentParser()
-ap.add_argument("pos", nargs="*")
-ap.add_argument("-i", "--input", dest="inp")
-ap.add_argument("-o", "--output", dest="out")
-ap.add_argument("--preset", default="sky_window")
-ap.add_argument("--cx", type=int, default=960)
-ap.add_argument("--cy", type=int, default=235)
-ap.add_argument("--font", default="Montserrat")
-ap.add_argument("--font_size", type=int, default=68)
-ap.add_argument("--max_chars", type=int, default=32)
-ap.add_argument("--primary_hex", "--primary", default="#F8F6F0")
-ap.add_argument("--accent_hex", "--highlight", default="#FAC05E")
-ap.add_argument("--title_text", default="")
-ap.add_argument("--subtitle_text", default="LYRICS")
-ap.add_argument("--title_start", type=float, default=0.1)
-ap.add_argument("--title_end", type=float, default=2.3)
-ap.add_argument("--export_srt", default="")
-args = ap.parse_args()
+def esc(txt):
+    return txt.replace("\\", "").replace("{", "(").replace("}", ")").strip()
 
-inp = args.inp or (args.pos[0] if len(args.pos) > 0 else "")
-out = args.out or (args.pos[1] if len(args.pos) > 1 else "")
-subs = pysubs2.load(inp, encoding="utf-8")
-cues = []
-for ev in subs:
-    t = clean_wrap(ev.text, args.max_chars)
-    if t and ev.end > ev.start:
-        cues.append((ev.start, ev.end, t))
+def parse_srt_time(t):
+    h, m, s, ms = map(int, re.split(r"[:,.]", t.strip()))
+    return h * 3600 + m * 60 + s + ms / 1000.0
 
-cx = args.cx
-cy = args.cy if args.preset == "sky_window" else (950 if args.preset == "lower_third" else 540)
-al = 2 if args.preset == "lower_third" else 5
-fs, fn = args.font_size, args.font
-p_col = hex_ass(args.primary_hex, "00")
-a_col = hex_ass(args.accent_hex, "00")
+def load_lines_from_words_json(json_path, max_chars, offset_s):
+    data = json.load(open(json_path, encoding="utf-8"))
+    lines = []
+    for seg in data.get("segments", []):
+        raw_words = seg.get("words") or []
+        words = []
+        for w in raw_words:
+            wt = esc(str(w.get("word", "")))
+            if not wt:
+                continue
+            ws = max(0.0, float(w.get("start", seg.get("start", 0.0))) + offset_s)
+            we = max(ws + 0.06, float(w.get("end", ws + 0.12)) + offset_s)
+            words.append((wt, ws, we))
+        if not words:
+            txt = esc(str(seg.get("text", "")))
+            if not txt:
+                continue
+            s0 = max(0.0, float(seg.get("start", 0.0)) + offset_s)
+            s1 = max(s0 + 0.35, float(seg.get("end", s0 + 1.0)) + offset_s)
+            toks = txt.split()
+            step = (s1 - s0) / max(1, len(toks))
+            words = [(tk, s0 + i * step, s0 + (i + 1) * step) for i, tk in enumerate(toks)]
 
-lines = [
-    "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
-    "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-    f"Style: Glow,{fn},{fs},&H88100A06,&H88100A06,&HFF000000,&HFF000000,1,0,0,0,100,100,1.4,0,1,0,0,{al},120,120,40,1\n"
-    f"Style: Lyric,{fn},{fs},{p_col},{p_col},&H36060910,&H90000000,1,0,0,0,100,100,1.4,0,1,2.4,3.4,{al},120,120,40,1\n"
-    f"Style: Title,{fn},94,{p_col},{p_col},&H36060910,&H90000000,1,0,0,0,100,100,4.2,0,1,2.4,3.4,5,120,120,40,1\n"
-    f"Style: Sub,{fn},46,{a_col},{a_col},&H36060910,&H90000000,1,0,0,0,100,100,11.0,0,1,1.8,2.6,5,120,120,40,1\n\n"
-    "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
-]
+        cur, cur_len = [], 0
+        for wt, ws, we in words:
+            gap_break = bool(cur) and (ws - cur[-1][2] > 0.72)
+            add_len = len(wt) + (1 if cur else 0)
+            if cur and (gap_break or cur_len + add_len > max_chars):
+                lines.append({"start": cur[0][1], "end": max(cur[0][1] + 0.35, cur[-1][2]), "words": cur})
+                cur, cur_len = [], 0
+            cur.append((wt, ws, we))
+            cur_len += len(wt) + (1 if len(cur) > 1 else 0)
+            if cur_len >= int(max_chars * 0.72) and wt[-1:] in ",.!?;":
+                lines.append({"start": cur[0][1], "end": max(cur[0][1] + 0.35, cur[-1][2]), "words": cur})
+                cur, cur_len = [], 0
+        if cur:
+            lines.append({"start": cur[0][1], "end": max(cur[0][1] + 0.35, cur[-1][2]), "words": cur})
+    return lines
 
-if args.title_text.strip():
-    t1 = int(args.title_start * 1000)
-    t2 = int(args.title_end * 1000)
-    if cues:
-        t2 = min(t2, max(t1 + 400, cues[0][0] - 200))
-    fi, fo = min(400, (t2 - t1) // 3), min(450, (t2 - t1) // 3)
-    tt = args.title_text.replace("\\n", "\\N")
-    lines.append(f"Dialogue: 0,{ts(t1)},{ts(t2)},Title,,0,0,0,,{{\\an5\\move({cx},{cy-14},{cx},{cy-24})\\fad({fi},{fo})}}{tt}\n")
-    if args.subtitle_text.strip():
-        lines.append(f"Dialogue: 0,{ts(t1+100)},{ts(t2)},Sub,,0,0,0,,{{\\an5\\move({cx},{cy+108},{cx},{cy+98})\\fad({fi},{fo})}}{args.subtitle_text}\n")
+def load_lines_from_srt(srt_path, max_chars):
+    raw = open(srt_path, encoding="utf-8", errors="ignore").read().strip()
+    lines = []
+    for blk in re.split(r"\n\s*\n", raw):
+        parts = blk.splitlines()
+        if len(parts) < 3 or "-->" not in parts[1]:
+            continue
+        a, z = parts[1].split("-->")
+        s0, s1 = parse_srt_time(a), parse_srt_time(z)
+        txt = esc(" ".join(parts[2:]))
+        if not txt:
+            continue
+        toks = txt.split()
+        step = max(0.08, (s1 - s0) / max(1, len(toks)))
+        cur, cur_len = [], 0
+        for i, tk in enumerate(toks):
+            ws, we = s0 + i * step, s0 + (i + 1) * step
+            if cur and cur_len + len(tk) + 1 > max_chars:
+                lines.append({"start": cur[0][1], "end": cur[-1][2], "words": cur})
+                cur, cur_len = [], 0
+            cur.append((tk, ws, we))
+            cur_len += len(tk) + (1 if len(cur) > 1 else 0)
+        if cur:
+            lines.append({"start": cur[0][1], "end": cur[-1][2], "words": cur})
+    return lines
 
-for s1, s2, txt in cues:
-    d = max(350, s2 - s1)
-    fi, fo = min(260, d // 4), min(320, int(d * 0.28))
-    mv = f"\\an5\\move({cx},{cy+12},{cx},{cy})" if args.preset != "lower_third" else ""
-    lines.append(f"Dialogue: 0,{ts(s1)},{ts(s2)},Glow,,0,0,0,,{{{mv}\\fad({fi},{fo})\\blur9}}{txt}\n")
-    lines.append(f"Dialogue: 1,{ts(s1)},{ts(s2)},Lyric,,0,0,0,,{{{mv}\\fad({fi},{fo})\\blur2.2\\t(0,{fi},\\blur0.2)\\t({max(fi,d-fo)},{d},\\blur2.2)}}{txt}\n")
+def build_kf_text(line):
+    s0, s1 = line["start"], line["end"]
+    cursor = s0
+    out = []
+    for idx, (wt, ws, we) in enumerate(line["words"]):
+        ws = max(cursor, min(ws, s1 - 0.05))
+        we = max(ws + 0.05, min(we, s1))
+        gap_cs = int(round((ws - cursor) * 100))
+        if gap_cs >= 2:
+            out.append(f"{{\\k{gap_cs}}}")
+        dur_cs = max(5, int(round((we - ws) * 100)))
+        sep = " " if idx < len(line["words"]) - 1 else ""
+        out.append(f"{{\\kf{dur_cs}}}{wt}{sep}")
+        cursor = we
+    return "".join(out).strip()
 
-open(out, "w", encoding="utf-8").write("".join(lines))
-if args.export_srt:
-    subs.save(args.export_srt, format_="srt")
-print(f"Styled {len(cues)} cues ({args.preset} @ {cx},{cy}) -> {out}")
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-i", "--input", required=True)
+    ap.add_argument("-o", "--output", required=True)
+    ap.add_argument("--preset", default="sky_window")
+    ap.add_argument("--cx", type=int, default=960)
+    ap.add_argument("--cy", type=int, default=260)
+    ap.add_argument("--font", default="Montserrat")
+    ap.add_argument("--font_size", type=int, default=64)
+    ap.add_argument("--max_chars", type=int, default=30)
+    ap.add_argument("--title_text", default="")
+    ap.add_argument("--subtitle_text", default="LYRICS")
+    ap.add_argument("--title_start", type=float, default=0.1)
+    ap.add_argument("--title_end", type=float, default=2.3)
+    ap.add_argument("--export_srt", default="")
+    ap.add_argument("--words_json", default="")
+    ap.add_argument("--karaoke_mode", default="kinetic")
+    ap.add_argument("--waveform_style", default="candlelight_gold")
+    ap.add_argument("--offset_ms", type=int, default=0)
+    args, _ = ap.parse_known_args()
+
+    pal = PALETTES.get(args.waveform_style, PALETTES["candlelight_gold"])
+    if args.words_json and os.path.exists(args.words_json):
+        lines = load_lines_from_words_json(args.words_json, args.max_chars, args.offset_ms / 1000.0)
+        src_tag = "word-level JSON"
+    else:
+        lines = load_lines_from_srt(args.input, args.max_chars)
+        src_tag = "SRT fallback"
+
+    # Clamp overlaps so only one active line sits in the center slot at any moment
+    for i in range(len(lines) - 1):
+        if lines[i]["end"] > lines[i + 1]["start"] - 0.04:
+            lines[i]["end"] = max(lines[i]["start"] + 0.25, lines[i + 1]["start"] - 0.04)
+
+    fs = args.font_size
+    ghost_fs = max(28, int(round(fs * 0.74)))
+    gap_y = int(round(fs * 1.26))
+    cx, cy = args.cx, args.cy
+    title_fs = int(round(fs * 1.42))
+    sub_fs = max(24, int(round(fs * 0.48)))
+
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Active,{args.font},{fs},{pal['active']},{pal['unsung']},{pal['outline']},&H78000000,-1,0,0,0,100,100,1.2,0,1,2.6,2.4,5,80,80,40,1
+Style: GhostPrev,{args.font},{ghost_fs},{pal['prev']},{pal['prev']},{pal['outline']},&H90000000,0,0,0,0,100,100,0.8,0,1,1.6,1.2,5,80,80,40,1
+Style: GhostNext,{args.font},{ghost_fs},{pal['next']},{pal['next']},{pal['outline']},&H98000000,0,0,0,0,100,100,0.8,0,1,1.4,1.0,5,80,80,40,1
+Style: IntroTitle,{args.font},{title_fs},{pal['title']},{pal['title']},{pal['outline']},&H70000000,-1,0,0,0,100,100,6.0,0,1,2.8,3.0,5,80,80,40,1
+Style: IntroSub,{args.font},{sub_fs},{pal['unsung']},{pal['unsung']},{pal['outline']},&H80000000,0,0,0,0,100,100,8.0,0,1,1.6,1.5,5,80,80,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    ev = []
+    if args.title_text.strip():
+        t1 = args.title_end
+        if lines and lines[0]["start"] > args.title_start + 0.6:
+            t1 = min(t1, lines[0]["start"] - 0.15)
+        if t1 > args.title_start + 0.35:
+            ev.append(f"Dialogue: 3,{ass_t(args.title_start)},{ass_t(t1)},IntroTitle,,0,0,0,,{{\\an5\\pos({cx},{cy - 22})\\blur1.4\\fad(260,360)}}{esc(args.title_text)}")
+            if args.subtitle_text.strip():
+                ev.append(f"Dialogue: 3,{ass_t(args.title_start + 0.12)},{ass_t(t1)},IntroSub,,0,0,0,,{{\\an5\\pos({cx},{cy + int(fs * 0.92)})\\blur0.8\\fad(260,360)}}{esc(args.subtitle_text)}")
+
+    rolling = (args.karaoke_mode == "kinetic")
+    for i, ln in enumerate(lines):
+        s0, s1 = ln["start"], ln["end"]
+        plain = " ".join(w[0] for w in ln["words"])
+        if rolling:
+            kf = build_kf_text(ln)
+            ev.append(f"Dialogue: 2,{ass_t(s0)},{ass_t(s1)},Active,,0,0,0,,{{\\an5\\move({cx},{cy + 14},{cx},{cy},0,170)\\blur1.2\\fad(120,140)}}{kf}")
+            if i > 0 and (s0 - lines[i - 1]["end"]) < 6.0:
+                prev_txt = " ".join(w[0] for w in lines[i - 1]["words"])
+                ev.append(f"Dialogue: 1,{ass_t(s0)},{ass_t(s1)},GhostPrev,,0,0,0,,{{\\an5\\move({cx},{cy - int(gap_y * 0.78)},{cx},{cy - gap_y},0,180)\\blur1.4\\fad(80,160)}}{prev_txt}")
+            if i + 1 < len(lines) and (lines[i + 1]["start"] - s1) < 6.0:
+                next_txt = " ".join(w[0] for w in lines[i + 1]["words"])
+                ev.append(f"Dialogue: 1,{ass_t(s0)},{ass_t(s1)},GhostNext,,0,0,0,,{{\\an5\\move({cx},{cy + int(gap_y * 1.15)},{cx},{cy + gap_y},0,180)\\blur1.6\\fad(160,80)}}{next_txt}")
+        else:
+            ev.append(f"Dialogue: 2,{ass_t(s0)},{ass_t(s1)},Active,,0,0,0,,{{\\an5\\pos({cx},{cy})\\blur1.2\\fad(140,140)}}{plain}")
+
+    with open(args.output, "w", encoding="utf-8") as f:
+        f.write(header + "\n".join(ev) + "\n")
+
+    if args.export_srt:
+        srt_blocks = []
+        for idx, ln in enumerate(lines, 1):
+            plain = " ".join(w[0] for w in ln["words"])
+            srt_blocks.append(f"{idx}\n{srt_t(ln['start'])} --> {srt_t(ln['end'])}\n{plain}\n")
+        with open(args.export_srt, "w", encoding="utf-8") as f:
+            f.write("\n".join(srt_blocks))
+
+    print(f"-> style_ass v2 ({args.karaoke_mode}, {src_tag}): {len(lines)} lines -> {args.output}")
+
+if __name__ == "__main__":
+    main()

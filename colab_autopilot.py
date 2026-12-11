@@ -17,9 +17,18 @@ cfg = json.load(open(job_path, encoding="utf-8"))
 print(f"=== AUTOPILOT v3 JOB: {cfg.get('output_prefix', 'Video')} ({MODE}) ===", flush=True)
 
 if MODE == "rclone":
-    bg_fn = cfg["bg_video_filename"]
-    print(f"-> Pulling background loop: {bg_fn}...", flush=True)
-    subprocess.run(["rclone", "copy", f"gdrive:Studio/assets/{bg_fn}", ASSETS], check=True)
+    bg_fn = cfg.get("bg_video_filename", "")
+    if bg_fn:
+        print(f"-> Pulling background loop: {bg_fn}...", flush=True)
+        subprocess.run(["rclone", "copy", f"gdrive:Studio/assets/{bg_fn}", ASSETS], check=False)
+    if cfg.get("enable_25d_cinematic", False) or cfg.get("enable_stem_physics", False):
+        for sf_name in ("cinematic_25d_engine.py", "style_ass.py"):
+            subprocess.run(["rclone", "copy", f"gdrive:Studio/scripts/{sf_name}", SCRIPTS], check=False)
+        sc_sub = cfg.get("bg_scenes_folder", "")
+        if sc_sub:
+            print(f"-> Pulling 2.5D cinematic stills ({sc_sub})...", flush=True)
+            os.makedirs(os.path.join(ASSETS, sc_sub), exist_ok=True)
+            subprocess.run(["rclone", "copy", f"gdrive:Studio/assets/{sc_sub}/", os.path.join(ASSETS, sc_sub)], check=True)
     if cfg.get("enable_3d_dancer", False):
         rig_sub = cfg.get("dancer_folder", "3d_dancer")
         print(f"-> Pulling 3D dancer rig ({rig_sub}) & Blender scripts...", flush=True)
@@ -79,7 +88,7 @@ prefix = cfg["output_prefix"]
 lyr_path = os.path.join(INBOX, cfg.get("lyrics_filename", "lyrics.txt"))
 stems_map, align_src = {}, wav_path
 
-if cfg.get("use_demucs_align", True) or cfg.get("enable_3d_dancer", False):
+if cfg.get("use_demucs_align", True) or cfg.get("enable_3d_dancer", False) or cfg.get("enable_25d_cinematic", False) or cfg.get("enable_stem_physics", False):
     try:
         print("-> Isolating vocals, drums & bass on GPU (Demucs htdemucs)...", flush=True)
         stems_map = isolate_stems(wav_path, prefix, dev)
@@ -91,19 +100,36 @@ if cfg.get("use_demucs_align", True) or cfg.get("enable_3d_dancer", False):
 w_model = cfg.get("whisper_model", "large-v3-turbo")
 print(f"-> Aligning vocals ({w_model}, token_step=200)...", flush=True)
 model = stable_whisper.load_model(w_model, device=dev)
-if os.path.exists(lyr_path) and open(lyr_path, encoding="utf-8").read().strip():
+align_mode = cfg.get("align_mode", "auto")
+use_lyrics = os.path.exists(lyr_path) and open(lyr_path, encoding="utf-8").read().strip() and align_mode != "transcribe"
+res = None
+if use_lyrics:
     raw_txt = open(lyr_path, encoding="utf-8").read().strip()
     try:
-        res = model.align(align_src, raw_txt, language="en", original_split=True, regroup=False, token_step=200, suppress_silence=True, vad=False)
+        res = model.align(align_src, raw_txt, language="en", original_split=True, regroup=True, token_step=200, suppress_silence=True, vad=True)
     except TypeError:
         res = model.align(align_src, raw_txt, language="en", original_split=True)
-else:
-    res = model.transcribe(align_src, language="en")
+    segs = [s for s in res.segments if s.text.strip()]
+    bad = sum(1 for s in segs if (s.end - s.start) < 0.45 or (s.end - s.start) > 12.0)
+    if align_mode == "auto" and (not segs or bad / max(1, len(segs)) > 0.15):
+        print(f"-> Alignment drift detected ({bad}/{len(segs)} bad cues). Auto-switching to Demucs vocal transcribe!", flush=True)
+        res = None
+if res is None:
+    res = model.transcribe(align_src, language="en", vad=True)
+try:
+    res.split_by_length(max_chars=int(cfg.get("max_chars", 34)))
+except Exception:
+    pass
 del model
 if dev == "cuda": torch.cuda.empty_cache()
 
 raw_srt, out_ass, out_srt = f"/content/{prefix}_raw.srt", os.path.join(EXPORTS, f"{prefix}_styled.ass"), os.path.join(EXPORTS, f"{prefix}.srt")
 res.to_srt_vtt(raw_srt, segment_level=True, word_level=False)
+raw_words_json = f"/content/{prefix}_words.json"
+try:
+    res.save_as_json(raw_words_json)
+except Exception:
+    raw_words_json = ""
 off_ms = int(cfg.get("sync_offset_ms", 0))
 if off_ms != 0:
     ss = pysubs2.load(raw_srt, encoding="utf-8")
@@ -117,12 +143,15 @@ s_out = subprocess.run([
     "--font", cfg.get("font", "Montserrat"), "--font_size", str(cfg.get("font_size", 68)), "--max_chars", str(cfg.get("max_chars", 32)),
     "--title_text", cfg.get("intro_title", ""), "--subtitle_text", cfg.get("intro_subtitle", "LYRICS"),
     "--title_start", str(cfg.get("intro_start", 0.1)), "--title_end", str(cfg.get("intro_end", 2.3)), "--export_srt", out_srt,
+    "--words_json", raw_words_json, "--karaoke_mode", cfg.get("karaoke_mode", "kinetic"),
+    "--waveform_style", cfg.get("waveform_style", "candlelight_gold"), "--offset_ms", str(off_ms),
 ], capture_output=True, text=True, check=True)
 print(s_out.stdout.strip(), flush=True)
 
-bg_path = os.path.join(ASSETS, cfg["bg_video_filename"])
+bg_path = os.path.join(ASSETS, cfg.get("bg_video_filename", "")) if cfg.get("bg_video_filename") else ""
 out_mp4 = os.path.join(EXPORTS, cfg.get("output_name", f"{prefix}_1080p_Lyrics.mp4"))
-assert os.path.exists(bg_path), f"Missing loop: {bg_path}"
+if not (cfg.get("enable_25d_cinematic", False) and cfg.get("bg_scenes_folder")):
+    assert bg_path and os.path.exists(bg_path), f"Missing loop: {bg_path}"
 shutil.copy2(out_ass, "/content/active_subs.ass")
 dur = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", wav_path], text=True).strip())
 
@@ -141,9 +170,38 @@ fout = max(0.0, dur - fout_d)
 pal = {"candlelight_gold": (0.96, 0.75, 0.42, "0xF2BA68"), "champagne_ivory": (0.95, 0.92, 0.86, "0xF2EBDC"), "teal_moonlight": (0.45, 0.86, 0.84, "0x73DBD6")}
 rr, gg, bb, bar_hex = pal.get(cfg.get("waveform_style", "candlelight_gold"), pal["candlelight_gold"])
 
-inputs, next_idx = ["-stream_loop", "-1", "-i", bg_path, "-i", wav_path], 2
+fg_mask_mp4 = None
+use_cinematic = cfg.get("enable_25d_cinematic", False) or cfg.get("enable_stem_physics", False)
+if use_cinematic:
+    bg_25d_mp4 = f"/content/{prefix}_bg25d.mp4"
+    fg_cand = f"/content/{prefix}_fg_mask.mp4" if (cfg.get("enable_25d_cinematic", False) and cfg.get("enable_depth_mask_lyrics", True)) else ""
+    sc_dir = os.path.join(ASSETS, cfg.get("bg_scenes_folder", "")) if cfg.get("bg_scenes_folder") else ""
+    c_cfg = "/content/cinematic_job.json"
+    json.dump({
+        "scenes_dir": sc_dir, "bg_video": bg_path,
+        "drums": stems_map.get("drums", ""), "bass": stems_map.get("bass", ""), "vocals": stems_map.get("vocals", ""),
+        "wav": wav_path, "dur": dur, "out_bg": bg_25d_mp4, "out_fg_mask": fg_cand, "cfg": cfg
+    }, open(c_cfg, "w"))
+    _cp = subprocess.Popen([sys.executable, "-u", os.path.join(SCRIPTS, "cinematic_25d_engine.py"), c_cfg], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for _ln in _cp.stdout: print(_ln, end="", flush=True)
+    if _cp.wait() != 0: raise subprocess.CalledProcessError(_cp.returncode, _cp.args)
+    bg_path = bg_25d_mp4
+    if fg_cand and os.path.exists(fg_cand) and os.path.getsize(fg_cand) > 1000:
+        fg_mask_mp4 = fg_cand
+
+inputs = (["-i", bg_path, "-i", wav_path] if use_cinematic else ["-stream_loop", "-1", "-i", bg_path, "-i", wav_path])
+next_idx = 2
 fc = ["[0:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1" + (",vignette=PI/5" if cfg.get("enable_vignette", False) else "") + "[v0]"]
 cur = "v0"
+lyrics_burned = False
+if fg_mask_mp4:
+    inputs += ["-i", fg_mask_mp4]
+    fg_i = next_idx; next_idx += 1
+    fc.append("[v0]split=2[bg_a][bg_b]")
+    fc.append("[bg_a]ass=/content/active_subs.ass[v_lyr]")
+    fc.append(f"[bg_b]format=rgba[bg_rgba];[{fg_i}:v]scale=1920:1080,format=gray[fg_gr];[bg_rgba][fg_gr]alphamerge[v_fg]")
+    fc.append("[v_lyr][v_fg]overlay=0:0:format=auto:shortest=1[v_dm]")
+    cur = "v_dm"; lyrics_burned = True
 
 if dancer_mov and os.path.exists(dancer_mov):
     ox = {"left": "85", "center": "(W-w)/2"}.get(cfg.get("dancer_pos", "right"), "W-w-85")
@@ -162,7 +220,8 @@ if cfg.get("enable_progress_bar", True):
     fc.append(f"[{cur}][{next_idx}:v]overlay=x='-1920+1920*t/{dur:.3f}':y=H-4:shortest=1[v2]")
     cur = "v2"
 
-fc.append(f"[{cur}]fade=t=in:st=0:d={fin},ass=/content/active_subs.ass,fade=t=out:st={fout:.2f}:d={fout_d},format=yuv420p[v]")
+sub_f = "" if lyrics_burned else "ass=/content/active_subs.ass,"
+fc.append(f"[{cur}]fade=t=in:st=0:d={fin},{sub_f}fade=t=out:st={fout:.2f}:d={fout_d},format=yuv420p[v]")
 base = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"] + inputs + ["-filter_complex", ";".join(fc), "-map", "[v]", "-map", "1:a", "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-shortest", "-movflags", "+faststart"]
 
 print(f"-> Rendering {dur:.1f}s 1080p MP4 on GPU...", flush=True)
