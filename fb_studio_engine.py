@@ -122,26 +122,49 @@ def load_gpu_pipeline():
     print("[GPU] RealVisXL Lightning hot in VRAM (~4s/image).")
     return pipe
 
+def find_system_espeak():
+    lib_cands = [
+        "/usr/lib/x86_64-linux-gnu/libespeak-ng.so.1",
+        "/usr/lib/aarch64-linux-gnu/libespeak-ng.so.1",
+        "/usr/lib/libespeak-ng.so.1",
+    ]
+    data_cands = [
+        "/usr/lib/x86_64-linux-gnu/espeak-ng-data",
+        "/usr/share/espeak-ng-data",
+        "/usr/lib/aarch64-linux-gnu/espeak-ng-data",
+    ]
+    lib_p = next((p for p in lib_cands if os.path.exists(p)), None)
+    data_p = next((p for p in data_cands if os.path.exists(os.path.join(p, "phontab"))), None)
+    return lib_p, data_p
+
 def get_kokoro():
     global KOKORO_INSTANCE
     if KOKORO_INSTANCE is not None:
         return KOKORO_INSTANCE
 
-    from kokoro_onnx import Kokoro
+    from kokoro_onnx import Kokoro, EspeakConfig
     mdir = "/content/kokoro_models"
     os.makedirs(mdir, exist_ok=True)
     model_p = os.path.join(mdir, "kokoro-v1.0.onnx")
     voices_p = os.path.join(mdir, "voices-v1.0.bin")
 
-    if not os.path.exists(model_p):
-        print("[KOKORO] Downloading kokoro-v1.0.onnx (fast Colab link)...")
-        subprocess.run(["curl", "-sSL", "-o", model_p, KOKORO_MODEL_URL], check=True)
-    if not os.path.exists(voices_p):
-        print("[KOKORO] Downloading voices-v1.0.bin...")
-        subprocess.run(["curl", "-sSL", "-o", voices_p, KOKORO_VOICES_URL], check=True)
+    if not os.path.exists(model_p) or os.path.getsize(model_p) < 50_000_000:
+        print("[KOKORO] Downloading kokoro-v1.0.onnx (~310MB)...", flush=True)
+        subprocess.run(["curl", "-fSL", "-o", model_p, KOKORO_MODEL_URL], check=True)
+    if not os.path.exists(voices_p) or os.path.getsize(voices_p) < 1_000_000:
+        print("[KOKORO] Downloading voices-v1.0.bin (~27MB)...", flush=True)
+        subprocess.run(["curl", "-fSL", "-o", voices_p, KOKORO_VOICES_URL], check=True)
 
-    KOKORO_INSTANCE = Kokoro(model_p, voices_p)
-    print("[KOKORO] Kokoro-ONNX (82M v1.0) ready.")
+    lib_p, data_p = find_system_espeak()
+    if lib_p and data_p:
+        print(f"[KOKORO] Binding system espeak-ng: {lib_p}", flush=True)
+        KOKORO_INSTANCE = Kokoro(model_p, voices_p, espeak_config=EspeakConfig(lib_path=lib_p, data_path=data_p))
+    else:
+        KOKORO_INSTANCE = Kokoro(model_p, voices_p)
+
+    # 0.2s phonemizer self-test so we know voice synthesis works before watch loop starts
+    KOKORO_INSTANCE.create("Ready.", voice="am_michael", speed=1.0, lang="en-us")
+    print("[KOKORO] Kokoro-ONNX (82M v1.0) verified & ready!", flush=True)
     return KOKORO_INSTANCE
 
 def split_sentences(text, max_len=320):
