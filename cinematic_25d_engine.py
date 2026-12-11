@@ -192,6 +192,21 @@ def main():
             still_paths.extend(glob.glob(os.path.join(scenes_dir, ext)))
         still_paths = sorted(still_paths)
 
+    if not still_paths and scenes_dir and cfg.get("scene_prompts") and device == "cuda":
+        gen_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scene_gen_sdxl.py")
+        if os.path.exists(gen_py):
+            pj = "/content/scene_prompts.json"
+            json.dump(cfg["scene_prompts"], open(pj, "w", encoding="utf-8"))
+            subprocess.run([sys.executable, "-u", gen_py, scenes_dir, pj, cfg.get("bg_scenes_folder", "")], check=False)
+            for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp"):
+                still_paths.extend(glob.glob(os.path.join(scenes_dir, ext)))
+            still_paths = sorted(still_paths)
+    if not still_paths and scenes_dir and job.get("bg_video") and os.path.exists(job["bg_video"]):
+        print("-> Falling back to 5 spaced stills from bg_video for 2.5D depth test...", flush=True)
+        os.makedirs(scenes_dir, exist_ok=True)
+        subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", job["bg_video"], "-vf", "fps=1,scale=1920:1080", "-frames:v", "5", f"{scenes_dir}/%02d_fb.jpg"], check=False)
+        still_paths = sorted(glob.glob(os.path.join(scenes_dir, "*.jpg")))
+
     want_mask = bool(still_paths) and bool(cfg.get("enable_depth_mask_lyrics", True)) and bool(job.get("out_fg_mask"))
     yy, xx = torch.meshgrid(
         torch.linspace(-1.0, 1.0, rh, device=device),

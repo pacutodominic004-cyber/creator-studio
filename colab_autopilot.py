@@ -22,13 +22,13 @@ if MODE == "rclone":
         print(f"-> Pulling background loop: {bg_fn}...", flush=True)
         subprocess.run(["rclone", "copy", f"gdrive:Studio/assets/{bg_fn}", ASSETS], check=False)
     if cfg.get("enable_25d_cinematic", False) or cfg.get("enable_stem_physics", False):
-        for sf_name in ("cinematic_25d_engine.py", "style_ass.py"):
+        for sf_name in ("cinematic_25d_engine.py", "style_ass.py", "scene_gen_sdxl.py"):
             subprocess.run(["rclone", "copy", f"gdrive:Studio/scripts/{sf_name}", SCRIPTS], check=False)
         sc_sub = cfg.get("bg_scenes_folder", "")
         if sc_sub:
             print(f"-> Pulling 2.5D cinematic stills ({sc_sub})...", flush=True)
             os.makedirs(os.path.join(ASSETS, sc_sub), exist_ok=True)
-            subprocess.run(["rclone", "copy", f"gdrive:Studio/assets/{sc_sub}/", os.path.join(ASSETS, sc_sub)], check=True)
+            subprocess.run(["rclone", "copy", f"gdrive:Studio/assets/{sc_sub}/", os.path.join(ASSETS, sc_sub)], check=False)
     if cfg.get("enable_3d_dancer", False):
         rig_sub = cfg.get("dancer_folder", "3d_dancer")
         print(f"-> Pulling 3D dancer rig ({rig_sub}) & Blender scripts...", flush=True)
@@ -199,7 +199,7 @@ if fg_mask_mp4:
     fg_i = next_idx; next_idx += 1
     fc.append("[v0]split=2[bg_a][bg_b]")
     fc.append("[bg_a]ass=/content/active_subs.ass[v_lyr]")
-    fc.append(f"[bg_b]format=rgba[bg_rgba];[{fg_i}:v]scale=1920:1080,format=gray[fg_gr];[bg_rgba][fg_gr]alphamerge[v_fg]")
+    fc.append(f"[bg_b]format=rgba[bg_rgba];[{fg_i}:v]scale=1920:1080,format=gray,lut=y='clip((val-22)*255/208,0,255)'[fg_gr];[bg_rgba][fg_gr]alphamerge[v_fg]")
     fc.append("[v_lyr][v_fg]overlay=0:0:format=auto:shortest=1[v_dm]")
     cur = "v_dm"; lyrics_burned = True
 
