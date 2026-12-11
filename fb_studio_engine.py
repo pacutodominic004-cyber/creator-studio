@@ -111,14 +111,16 @@ def load_gpu_pipeline():
     model_id = "SG161222/RealVisXL_V5.0_Lightning"
     print(f"[GPU] Loading {model_id} in FP16 for Colab T4...")
     pipe = StableDiffusionXLPipeline.from_pretrained(
-        model_id, torch_dtype=torch.float16, use_safetensors=True
+        model_id, dtype=torch.float16, use_safetensors=True
     )
     pipe.scheduler = DPMSolverMultistepScheduler.from_config(
         pipe.scheduler.config, algorithm_type="sde-dpmsolver++", use_karras_sigmas=True
     )
     pipe.to("cuda")
-    pipe.enable_vae_slicing()
-    pipe.enable_attention_slicing()
+    if hasattr(pipe, 'vae') and hasattr(pipe.vae, 'enable_slicing'):
+        pipe.vae.enable_slicing()
+    if hasattr(pipe, 'enable_attention_slicing'):
+        pipe.enable_attention_slicing()
     print("[GPU] RealVisXL Lightning hot in VRAM (~4s/image).")
     return pipe
 
