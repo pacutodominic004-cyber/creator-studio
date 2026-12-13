@@ -108,23 +108,46 @@ def estimate_depth_and_mask(pil_img, rw, rh, proc, mdl, device, cfg):
     mask_t = F.avg_pool2d(torch.from_numpy(mask).unsqueeze(0).unsqueeze(0), 5, stride=1, padding=2)
     return rgb_t, d_warp, mask_t, occ
 
-def has_nvenc():
-    r = subprocess.run(
-        ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
-         "-i", "color=black:s=64x64:d=0.1", "-c:v", "h264_nvenc", "-f", "null", "-"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    )
-    return r.returncode == 0
+NVENC_ARGS = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0"]
+X264_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
 
-def open_writer(out_path, rw, rh, fps, pix_fmt, use_nvenc):
-    enc = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0"] if use_nvenc else [
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18"
+def work_root():
+    env_r = os.environ.get("STUDIO_WORK_ROOT", "").strip()
+    if env_r:
+        os.makedirs(env_r, exist_ok=True)
+        return env_r
+    if os.path.isdir("/kaggle/working"):
+        return "/kaggle/working"
+    if os.path.isdir("/content"):
+        return "/content"
+    r = os.environ.get("TMPDIR") or os.path.expanduser("~/tmp")
+    os.makedirs(r, exist_ok=True)
+    return r
+
+def has_nvenc():
+    cmd = [
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x64", "-r", "24", "-i", "-",
+        *NVENC_ARGS, "-pix_fmt", "yuv420p", "-g", "48", "-f", "null", "-"
     ]
+    try:
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p.stdin.write(bytes(64 * 64 * 3))
+        p.stdin.close()
+        return p.wait() == 0
+    except Exception:
+        return False
+
+def open_writer(out_path, rw, rh, fps, pix_fmt, use_nvenc, is_mask=False):
+    enc = NVENC_ARGS if (use_nvenc and not is_mask) else X264_ARGS
     cmd = [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
         "-f", "rawvideo", "-pix_fmt", pix_fmt, "-s", f"{rw}x{rh}", "-r", str(fps), "-i", "-",
-        *enc, "-pix_fmt", "yuv420p", "-g", "48", out_path
     ]
+    if is_mask:
+        cmd += ["-vf", "scale=in_range=full:out_range=full,format=yuv420p", *enc, "-color_range", "pc", "-g", "48", out_path]
+    else:
+        cmd += [*enc, "-pix_fmt", "yuv420p", "-g", "48", out_path]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
 def make_bokeh_engine(rw, rh, n_particles, pal_rgb, device):
@@ -195,8 +218,9 @@ def main():
     if not still_paths and scenes_dir and cfg.get("scene_prompts") and device == "cuda":
         gen_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scene_gen_sdxl.py")
         if os.path.exists(gen_py):
-            pj = "/content/scene_prompts.json"
-            json.dump(cfg["scene_prompts"], open(pj, "w", encoding="utf-8"))
+            pj = os.path.join(work_root(), "scene_prompts.json")
+            with open(pj, "w", encoding="utf-8") as f:
+                json.dump(cfg["scene_prompts"], f)
             subprocess.run([sys.executable, "-u", gen_py, scenes_dir, pj, cfg.get("bg_scenes_folder", "")], check=False)
             for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp"):
                 still_paths.extend(glob.glob(os.path.join(scenes_dir, ext)))
@@ -204,8 +228,15 @@ def main():
     if not still_paths and scenes_dir and job.get("bg_video") and os.path.exists(job["bg_video"]):
         print("-> Falling back to 5 spaced stills from bg_video for 2.5D depth test...", flush=True)
         os.makedirs(scenes_dir, exist_ok=True)
-        subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", job["bg_video"], "-vf", "fps=1,scale=1920:1080", "-frames:v", "5", f"{scenes_dir}/%02d_fb.jpg"], check=False)
+        subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", job["bg_video"], "-vf", "fps=1,scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080", "-frames:v", "5", f"{scenes_dir}/%02d_fb.jpg"], check=False)
         still_paths = sorted(glob.glob(os.path.join(scenes_dir, "*.jpg")))
+
+    if not still_paths:
+        bg_vid = job.get("bg_video", "")
+        if not bg_vid or not os.path.exists(bg_vid):
+            raise FileNotFoundError(
+                f"No 2.5D scene stills found in '{scenes_dir}' and fallback bg_video is missing: '{bg_vid}'"
+            )
 
     want_mask = bool(still_paths) and bool(cfg.get("enable_depth_mask_lyrics", True)) and bool(job.get("out_fg_mask"))
     yy, xx = torch.meshgrid(
@@ -215,7 +246,7 @@ def main():
     base_grid = torch.stack([xx, yy], dim=-1).unsqueeze(0)
     bokeh_step = make_bokeh_engine(rw, rh, int(cfg.get("bokeh_count", 75)), pal_rgb, device)
     bg_proc = open_writer(job["out_bg"], rw, rh, fps, "rgb24", use_nv)
-    fg_proc = open_writer(job["out_fg_mask"], rw, rh, fps, "gray", use_nv) if want_mask else None
+    fg_proc = open_writer(job["out_fg_mask"], rw, rh, fps, "gray", False, is_mask=True) if want_mask else None
 
     if still_paths:
         print(f"-> Found {len(still_paths)} stills for 2.5D Depth-Anything-V2 parallax.", flush=True)

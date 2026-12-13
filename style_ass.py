@@ -53,7 +53,10 @@ def srt_t(sec):
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 def esc(txt):
-    return txt.replace("\\", "").replace("{", "(").replace("}", ")").strip()
+    s = str(txt).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    s = s.replace("\\N", "\x00NL\x00").replace("\\n", "\x00NL\x00")
+    s = s.replace("\\", "").replace("{", "(").replace("}", ")")
+    return s.replace("\x00NL\x00", "\\N").strip()
 
 def parse_srt_time(t):
     h, m, s, ms = map(int, re.split(r"[:,.]", t.strip()))
@@ -125,19 +128,36 @@ def load_lines_from_srt(srt_path, max_chars):
     return lines
 
 def build_kf_text(line):
-    s0, s1 = line["start"], line["end"]
-    cursor = s0
+    s0, s1 = line["start"], max(line["start"] + 0.05, line["end"])
+    total_cs = max(5, int(round((s1 - s0) * 100)))
+    words = line["words"]
+    n = len(words)
+    if n == 0:
+        return ""
+    cursor_cs = 0
     out = []
-    for idx, (wt, ws, we) in enumerate(line["words"]):
-        ws = max(cursor, min(ws, s1 - 0.05))
-        we = max(ws + 0.05, min(we, s1))
-        gap_cs = int(round((ws - cursor) * 100))
-        if gap_cs >= 2:
+    for idx, (wt, ws, we) in enumerate(words):
+        rem_words = n - idx
+        min_tail = rem_words - 1
+        target_s = max(cursor_cs, min(int(round((ws - s0) * 100)), max(cursor_cs, total_cs - rem_words)))
+        gap_cs = target_s - cursor_cs
+        if gap_cs > 0:
             out.append(f"{{\\k{gap_cs}}}")
-        dur_cs = max(5, int(round((we - ws) * 100)))
-        sep = " " if idx < len(line["words"]) - 1 else ""
-        out.append(f"{{\\kf{dur_cs}}}{wt}{sep}")
-        cursor = we
+            cursor_cs += gap_cs
+        raw_e = int(round((we - s0) * 100))
+        max_e = max(cursor_cs + 1, total_cs - min_tail)
+        target_e = min(max(cursor_cs + 1, raw_e), max_e)
+        if idx == n - 1:
+            target_e = max(cursor_cs + 1, min(target_e, total_cs))
+        dur_cs = max(1, target_e - cursor_cs)
+        if cursor_cs + dur_cs > total_cs:
+            dur_cs = max(0, total_cs - cursor_cs)
+        sep = " " if idx < n - 1 else ""
+        if dur_cs > 0:
+            out.append(f"{{\\kf{dur_cs}}}{wt}{sep}")
+            cursor_cs += dur_cs
+        else:
+            out.append(f"{wt}{sep}")
     return "".join(out).strip()
 
 def main():
@@ -169,10 +189,17 @@ def main():
         lines = load_lines_from_srt(args.input, args.max_chars)
         src_tag = "SRT fallback"
 
-    # Clamp overlaps so only one active line sits in the center slot at any moment
+    # Sort chronologically and clamp overlaps so only one active line sits at (cx, cy)
+    lines.sort(key=lambda x: (x["start"], x["end"]))
     for i in range(len(lines) - 1):
-        if lines[i]["end"] > lines[i + 1]["start"] - 0.04:
-            lines[i]["end"] = max(lines[i]["start"] + 0.25, lines[i + 1]["start"] - 0.04)
+        nxt_start = lines[i + 1]["start"]
+        if lines[i]["start"] >= nxt_start - 0.04:
+            lines[i + 1]["start"] = lines[i]["start"] + 0.25
+            lines[i + 1]["end"] = max(lines[i + 1]["end"], lines[i + 1]["start"] + 0.25)
+            nxt_start = lines[i + 1]["start"]
+        max_end = nxt_start - 0.04
+        if lines[i]["end"] > max_end:
+            lines[i]["end"] = max(lines[i]["start"] + 0.05, max_end)
 
     fs = args.font_size
     ghost_fs = max(28, int(round(fs * 0.74)))
@@ -202,7 +229,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ev = []
     if args.title_text.strip():
         t1 = args.title_end
-        if lines and lines[0]["start"] > args.title_start + 0.6:
+        if lines:
             t1 = min(t1, lines[0]["start"] - 0.15)
         if t1 > args.title_start + 0.35:
             ev.append(f"Dialogue: 3,{ass_t(args.title_start)},{ass_t(t1)},IntroTitle,,0,0,0,,{{\\an5\\pos({cx},{cy - 22})\\blur1.4\\fad(260,360)}}{esc(args.title_text)}")
