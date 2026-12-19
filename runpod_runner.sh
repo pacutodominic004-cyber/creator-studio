@@ -44,6 +44,7 @@ Subcommands:
   subs <Prefix>       Demucs vocals + Whisper large-v3-turbo + style_ass.py -> SRT & ASS
   images <JobJson>    RealVisXL_V5.0_Lightning batch generation from JSON (local or gdrive:)
   full25d <Prefix>    End-to-end scripts/colab_autopilot.py 2.5D pipeline on Drive assets
+  movie <JobJson>     Wan 2.2 TI2V-5B / LTX-2.5 AV batch clips from movie_job.json (local or gdrive:)
   status              List all active pods (ID, Name, GPU, Cloud, Status, Cost/hr)
   kill-all            Immediately terminate every active pod via DELETE /v2/pods/{id}
 
@@ -638,8 +639,15 @@ except Exception:
       rclone copy "${remote_dir%/}/${rel_item}" "$TMP_DIR/" -P
     }
     if [ -f "$TMP_DIR/$base_name" ]; then
-      cp -f "$TMP_DIR/$base_name" "$EXPORT_DIR/$base_name"
-      downloaded+=("$TMP_DIR/$base_name" "$EXPORT_DIR/$base_name")
+      if [ "$mode" = "movie" ] && [ -n "$prefix" ]; then
+        local movie_clips_dir="$TMP_DIR/movie_work/${prefix}/04_clips_raw"
+        mkdir -p "$movie_clips_dir"
+        mv -f "$TMP_DIR/$base_name" "$movie_clips_dir/$base_name"
+        downloaded+=("$movie_clips_dir/$base_name")
+      else
+        cp -f "$TMP_DIR/$base_name" "$EXPORT_DIR/$base_name"
+        downloaded+=("$TMP_DIR/$base_name" "$EXPORT_DIR/$base_name")
+      fi
     fi
   done
 
@@ -679,6 +687,30 @@ cmd_run_job() {
         job_json_remote="gdrive:Studio/inbox/$(basename "$job_json_arg")"
       else
         job_json_remote="$job_json_arg"
+      fi
+      ;;
+    movie)
+      job_json_arg="${arg1:-$TMP_DIR/movie_job.json}"
+      if [ -z "$job_json_arg" ]; then
+        echo "ERROR: movie requires <JobJson> (local file path or gdrive:... path)." >&2
+        exit 1
+      fi
+      if [ -f "$job_json_arg" ]; then
+        local movie_meta movie_drive_root has_ltx
+        movie_meta=$(python3 -c 'import json,sys
+d = json.load(open(sys.argv[1]))
+slug = d.get("slug") or "movie"
+root = (d.get("drive_root") or f"gdrive:Studio/movies/{slug}").rstrip("/")
+has_ltx = "1" if any(s.get("approved", True) and s.get("render_tier") == "ltx25_av" for s in d.get("shots", [])) else "0"
+print(f"{slug}|{root}|{has_ltx}")' "$job_json_arg")
+        IFS='|' read -r prefix movie_drive_root has_ltx <<< "$movie_meta"
+        job_json_remote="${movie_drive_root}/movie_job.json"
+        if [ -z "${RUNPOD_DISK_GB:-}" ]; then
+          [ "$has_ltx" = "1" ] && DEFAULT_DISK_GB=120 || DEFAULT_DISK_GB=80
+        fi
+      else
+        job_json_remote="$job_json_arg"
+        [ -z "${RUNPOD_DISK_GB:-}" ] && DEFAULT_DISK_GB=100
       fi
       ;;
   esac
@@ -763,6 +795,12 @@ PY_GPU_CHK
     fi
   elif [ "$mode" = "images" ] && [ -f "$job_json_arg" ]; then
     rclone copyto "$job_json_arg" "$job_json_remote" -P
+  elif [ "$mode" = "movie" ] && [ -f "$job_json_arg" ]; then
+    rclone copyto "$job_json_arg" "$job_json_remote" -P
+    local kf_local="$TMP_DIR/movie_work/${prefix}/03_keyframes"
+    if [ -d "$kf_local" ]; then
+      rclone copy "$kf_local/" "${job_json_remote%/movie_job.json}/03_keyframes/" -P
+    fi
   fi
 
   local status_local="$TMP_DIR/.runpod_status.json"
@@ -958,7 +996,7 @@ case "$SUBCMD" in
   kill-all)
     cmd_kill_all
     ;;
-  subs|images|full25d)
+  subs|images|full25d|movie)
     cmd_run_job "$SUBCMD" "${POS_ARGS[0]:-}"
     ;;
   *)

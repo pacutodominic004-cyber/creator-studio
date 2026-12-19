@@ -191,7 +191,16 @@ def ensure_pip_packages(mod_to_pkg) -> None:
     if not need:
         return
     log(f"-> Installing Python packages: {', '.join(need)}")
-    run_cmd([sys.executable, "-m", "pip", "install", "-q", *need], check=True)
+    subprocess.run(
+        [
+            sys.executable, "-m", "pip", "install",
+            "--no-cache-dir", "--prefer-binary",
+            "--upgrade-strategy", "only-if-needed",
+            "--progress-bar", "off",
+            *need,
+        ],
+        check=True,
+    )
 
 
 def log_gpu_info() -> None:
@@ -510,10 +519,10 @@ def load_realvis_pipeline(model_id: str, cache_dir: str, device: str):
 
     pipe = None
     attempts = (
-        {"dtype": torch.float16, "variant": "fp16"},
         {"torch_dtype": torch.float16, "variant": "fp16"},
-        {"dtype": torch.float16},
         {"torch_dtype": torch.float16},
+        {"dtype": torch.float16, "variant": "fp16"},
+        {"dtype": torch.float16},
     )
     for kw in attempts:
         try:
@@ -523,9 +532,10 @@ def load_realvis_pipeline(model_id: str, cache_dir: str, device: str):
                 cache_dir=cache_dir,
                 **kw,
             )
+            log(f"-> Loaded {model_id} with {kw}")
             break
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError, OSError) as exc:
+            log(f"-> Load attempt {kw} skipped: {exc}")
     if pipe is None:
         pipe = StableDiffusionXLPipeline.from_pretrained(
             model_id, use_safetensors=True, cache_dir=cache_dir
@@ -648,13 +658,17 @@ def run_images_mode(args, reporter: StatusReporter, work_root: str) -> None:
     reporter.update("installing", "Ensuring diffusers, transformers, accelerate, safetensors, pillow")
     ensure_pip_packages(
         [
-            ("diffusers", "diffusers"),
-            ("transformers", "transformers"),
-            ("accelerate", "accelerate"),
-            ("safetensors", "safetensors"),
+            ("diffusers", "diffusers==0.31.0"),
+            ("transformers", "transformers==4.46.3"),
+            ("accelerate", "accelerate==1.1.1"),
+            ("safetensors", "safetensors==0.4.5"),
+            ("huggingface_hub", "huggingface_hub==0.26.5"),
+            ("hf_transfer", "hf_transfer"),
             ("PIL", "pillow"),
         ]
     )
+    if importlib.util.find_spec("hf_transfer") is not None:
+        os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 
     import torch
 
@@ -774,14 +788,68 @@ def run_full25d_mode(args, reporter: StatusReporter, work_root: str) -> None:
     )
 
 
+
+class _MovieReporterAdapter:
+    """Signature-safe adapter around StatusReporter.update for runpod_movie_engine."""
+
+    def __init__(self, reporter: StatusReporter):
+        self._r = reporter
+
+    def update(self, stage: str, detail: str = "", outputs=None, extra=None, **kwargs):
+        import inspect
+        sig = inspect.signature(self._r.update)
+        params = sig.parameters
+        call_kw = {}
+        if outputs is not None and "outputs" in params:
+            call_kw["outputs"] = outputs
+        if isinstance(extra, dict):
+            if "remote_dir" in extra and "remote_dir" in params:
+                call_kw["remote_dir"] = extra["remote_dir"]
+            if "extra" in params:
+                call_kw["extra"] = extra
+        for k, v in kwargs.items():
+            if k in params:
+                call_kw[k] = v
+        # Ensure remote_dir and slug also persist if StatusReporter exposes them on status payload
+        if isinstance(extra, dict) and "remote_dir" in extra and hasattr(self._r, "remote_dir"):
+            setattr(self._r, "remote_dir", extra["remote_dir"])
+        return self._r.update(stage, detail, **call_kw)
+
+
+def run_movie_mode(args, reporter: StatusReporter, work_root: str) -> None:
+    import importlib.util
+
+    job_remote = (args.job_json or "").strip()
+    if not job_remote:
+        if args.prefix:
+            job_remote = f"gdrive:Studio/movies/{args.prefix}/movie_job.json"
+        else:
+            raise ValueError("movie mode requires --job-json (or --prefix)")
+    if not job_remote.startswith("gdrive:"):
+        job_remote = f"gdrive:Studio/inbox/{job_remote.lstrip('/')}"
+
+    scripts_dir = os.path.join(work_root, "scripts")
+    os.makedirs(scripts_dir, exist_ok=True)
+    engine_path = os.path.join(scripts_dir, "runpod_movie_engine.py")
+    reporter.update("bootstrapping", "Pulling runpod_movie_engine.py from gdrive:Studio/scripts/")
+    run_cmd(["rclone", "copyto", "gdrive:Studio/scripts/runpod_movie_engine.py", engine_path])
+
+    spec = importlib.util.spec_from_file_location("runpod_movie_engine", engine_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load module spec from {engine_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.run_movie_engine(job_remote, _MovieReporterAdapter(reporter), work_root)
+
+
 def parse_args():
     ap = argparse.ArgumentParser(description="RunPod GPU container worker for Hybrid Mobile Creator Studio")
     ap.add_argument(
         "--mode",
-        choices=("subs", "images", "full25d"),
+        choices=("subs", "images", "full25d", "movie"),
         default=os.environ.get("RUNPOD_MODE", "").strip() or None,
         required=False,
-        help="Execution mode: subs, images, or full25d",
+        help="Execution mode: subs, images, full25d, or movie",
     )
     ap.add_argument(
         "--prefix",
@@ -831,6 +899,8 @@ def main() -> int:
             run_images_mode(args, reporter, work_root)
         elif args.mode == "full25d":
             run_full25d_mode(args, reporter, work_root)
+        elif args.mode == "movie":
+            run_movie_mode(args, reporter, work_root)
         else:
             raise ValueError(f"Unsupported mode: {args.mode}")
 
