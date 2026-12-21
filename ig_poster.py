@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Authen Dom Instagram Graph API v27.0 CLI — Resumable Local Reels, Trial Reels & Comments."""
-import argparse, json, os, sys, time
+import argparse, json, sys, time
 from pathlib import Path
 import requests
 
@@ -87,10 +87,11 @@ def cmd_reel(cfg, video_path, caption="", trial=False, comment=""):
         "media_type": "REELS",
         "upload_type": "resumable",
         "caption": caption,
-        "share_to_feed": not trial,
     }
     if trial:
         payload["trial_params"] = {"graduation_strategy": "MANUAL"}
+    else:
+        payload["share_to_feed"] = True
 
     init = requests.post(
         f"{base}/{ig_id}/media",

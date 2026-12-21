@@ -72,13 +72,19 @@ exp = "NEVER" if dbg.get("expires_at") == 0 else dbg.get("expires_at")
 print(f"[FACEBOOK ] OK -> Authen Dom ({PAGE_ID}) | Valid: {dbg.get('is_valid')} | Expires: {exp}")
 print(f"            Scopes: {', '.join(scopes)}")
 
-ig_lookup = api(PAGE_ID, {"fields": "instagram_business_account{id,username,name}", "access_token": long_u}, fatal=False)
-ig_acc = ig_lookup.get("instagram_business_account") if isinstance(ig_lookup, dict) else None
+ig_lookup = api(
+    PAGE_ID,
+    {"fields": "instagram_business_account{id,username,name},connected_instagram_account{id,username}", "access_token": long_u},
+    fatal=False,
+)
+ig_acc = None
+if isinstance(ig_lookup, dict):
+    ig_acc = ig_lookup.get("instagram_business_account") or ig_lookup.get("connected_instagram_account")
 
 if ig_acc and ig_acc.get("id"):
     ig_id = str(ig_acc["id"])
-    probe_page = api(ig_id, {"fields": "id,username", "access_token": page_tok}, fatal=False)
-    if "id" in probe_page:
+    probe_page = api(f"{ig_id}/content_publishing_limit", {"fields": "quota_usage", "access_token": page_tok}, fatal=False)
+    if isinstance(probe_page, dict) and "data" in probe_page:
         ig_tok, tok_kind = page_tok, "PAGE (NEVER EXPIRES)"
     else:
         ig_tok, tok_kind = long_u, "USER (~60 DAYS)"
@@ -100,9 +106,8 @@ if ig_acc and ig_acc.get("id"):
     hub_cfg["instagram"] = ig_cfg
     print(f"[INSTAGRAM] OK -> @{ig_cfg['username']} (ID: {ig_id}) | Token: {tok_kind}")
 else:
-    print("[INSTAGRAM] Not linked yet — link your IG Professional account to Page 1510166482182362 & include instagram_basic in Graph API Explorer.")
-    if "_body" in ig_lookup:
-        print(f"            Meta detail: {ig_lookup['_body']}")
+    print("[INSTAGRAM] Not linked yet — confirm IG is switched to Professional & linked to Page 1510166482182362.")
+    print(f"            Meta response: {json.dumps(ig_lookup)}")
 
 hub_path.write_text(json.dumps(hub_cfg, indent=2) + "\n")
 os.chmod(hub_path, 0o600)
