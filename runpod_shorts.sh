@@ -13,9 +13,9 @@ STATUS_REMOTE="gdrive:Studio/inbox/.runpod_shorts_status.json"
 REMOTE_OUT="gdrive:Studio/exports/After_Nine_Shorts"
 DEFAULT_IMAGE="${RUNPOD_IMAGE:-runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04}"
 DEFAULT_GPUS="NVIDIA RTX A4000,NVIDIA GeForce RTX 3090,NVIDIA RTX A5000,NVIDIA L4,NVIDIA GeForce RTX 4090"
-CLOUD_TIER="COMMUNITY"
+CLOUD_TIER="AUTO"
 MAX_MINS=15
-DISK_GB=20
+DISK_GB=40
 DUR_S=30
 DRY_RUN=0
 
@@ -340,7 +340,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "  Tracks  : ${TRACK_CSV} (${DUR_S}s each)"
   echo "  GPUs    : ${GPU_CHAIN}"
   echo "  Cloud   : ${CLOUD_TIER} | Disk: ${DISK_GB}GB ephemeral | Watchdog: ${MAX_MINS}m"
-  build_payload "$POD_NAME" "${GPU_LIST[0]}" "$JOB_ID" "1" "$RCLONE_CONF"
+  CLOUD_TIER=$([ "$CLOUD_TIER" = "AUTO" ] && echo "SECURE" || echo "$CLOUD_TIER"); build_payload "$POD_NAME" "${GPU_LIST[0]}" "$JOB_ID" "1" "$RCLONE_CONF"
   exit 0
 fi
 
@@ -362,9 +362,58 @@ json.dump({
 PY_ST
 rclone copyto "$STATUS_LOCAL" "$STATUS_REMOTE"
 
-echo "=== [2/4] Booting RunPod v2 Pod (tracks=${TRACK_CSV}, disk=${DISK_GB}GB ephemeral) ==="
-for gid in "${GPU_LIST[@]}"; do
-  echo "-> Trying GPU: ${gid} (${CLOUD_TIER})..."
+echo "=== [2/4] Querying live RunPod GPU stock & booting pod (tracks=${TRACK_CSV}, disk=${DISK_GB}GB ephemeral) ==="
+mapfile -t CANDIDATES < <(python3 - "$API_BASE" "$CLOUD_TIER" "$GPU_CHAIN" << 'PY_PICK'
+import json, os, sys, urllib.request
+api_base, want_cloud, chain = sys.argv[1], sys.argv[2], sys.argv[3]
+tiers = ["community", "secure"] if want_cloud == "AUTO" else [want_cloud.lower()]
+seen, picks = set(), []
+
+try:
+    req = urllib.request.Request(
+        f"{api_base}/gpus",
+        headers={"Authorization": f"Bearer {os.environ['RUNPOD_API_KEY']}", "Accept": "application/json"},
+    )
+    raw = json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8"))
+    items = raw if isinstance(raw, list) else raw.get("gpus", [])
+    live = []
+    for g in items:
+        gid = g.get("id")
+        if not gid:
+            continue
+        prices = g.get("price") or {}
+        for t in tiers:
+            if g.get(t):
+                pr = float(prices.get(t) or 9.99)
+                if 0 < pr <= 0.85:
+                    live.append((pr, gid, t.upper()))
+    live.sort(key=lambda x: x[0])
+    for pr, gid, t in live[:12]:
+        if (gid, t) not in seen:
+            seen.add((gid, t))
+            picks.append(f"{t}	{gid}	${pr:.3f}/hr")
+except Exception as e:
+    sys.stderr.write(f"[rshorts] Live /v2/gpus lookup skipped ({e}); using multi-tier fallback.\n")
+
+fallback_gpus = [x.strip() for x in chain.split(",") if x.strip()] + [
+    "NVIDIA RTX 2000 Ada Generation", "NVIDIA RTX 4000 Ada Generation",
+    "NVIDIA RTX A4500", "NVIDIA A40", "NVIDIA L40S",
+]
+for t in [x.upper() for x in tiers]:
+    for gid in fallback_gpus:
+        if (gid, t) not in seen:
+            seen.add((gid, t))
+            picks.append(f"{t}	{gid}	fallback")
+
+for row in picks[:16]:
+    print(row)
+PY_PICK
+)
+
+for row in "${CANDIDATES[@]}"; do
+  IFS=$'	' read -r try_cloud gid est_price <<< "$row"
+  CLOUD_TIER="$try_cloud"
+  echo "-> Trying GPU: ${gid} (${CLOUD_TIER}, ${est_price})..."
   RESP=$(build_payload "$POD_NAME" "$gid" "$JOB_ID" "0" "$RCLONE_CONF" \
     | curl -sS -w "\n%{http_code}" -X POST \
         -H "Authorization: Bearer ${RUNPOD_API_KEY}" \
@@ -376,11 +425,11 @@ for gid in "${GPU_LIST[@]}"; do
     ACTIVE_POD_ID=$(printf '%s' "$BODY" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')
     if [ -n "$ACTIVE_POD_ID" ]; then
       COST=$(printf '%s' "$BODY" | python3 -c 'import json,sys; print(f"${float(json.load(sys.stdin).get(\"cost\",0)):.3f}/hr")')
-      echo "-> Created pod ${ACTIVE_POD_ID} on ${gid} (${COST})"
+      echo "-> Created pod ${ACTIVE_POD_ID} on ${gid} (${CLOUD_TIER}, ${COST})"
       break
     fi
   fi
-  echo "-> Unavailable on ${gid} (HTTP ${CODE}): $(printf '%s' "$BODY" | tr '\n' ' ' | cut -c1-180)"
+  echo "-> Unavailable on ${gid} (${CLOUD_TIER}, HTTP ${CODE}): $(printf '%s' "$BODY" | tr '\n' ' ' | cut -c1-180)"
 done
 
 [ -n "$ACTIVE_POD_ID" ] || { echo "ERROR: Could not provision pod on GPU chain: ${GPU_CHAIN}" >&2; exit 1; }
