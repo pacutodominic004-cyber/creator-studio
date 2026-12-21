@@ -194,12 +194,23 @@ NEED_APT=()
 command -v curl >/dev/null 2>&1 || NEED_APT+=(curl ca-certificates)
 command -v ffmpeg >/dev/null 2>&1 || NEED_APT+=(ffmpeg)
 command -v fc-cache >/dev/null 2>&1 || NEED_APT+=(fontconfig fonts-dejavu-core)
-command -v rclone >/dev/null 2>&1 || NEED_APT+=(rclone)
 
 if [ "${#NEED_APT[@]}" -gt 0 ]; then
-  echo "[container] Installing: ${NEED_APT[*]}..."
-  DEBIAN_FRONTEND=noninteractive apt-get -qq update
-  DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends "${NEED_APT[@]}"
+  echo "[container] Cleaning apt cache & installing: ${NEED_APT[*]}..."
+  for try in 1 2; do
+    rm -rf /var/cache/apt/*.bin /var/cache/apt/archives/partial/* /var/lib/apt/lists/*
+    apt-get clean >/dev/null 2>&1 || true
+    if DEBIAN_FRONTEND=noninteractive apt-get -qq update \
+         -o Acquire::CompressionTypes::Order::=gz \
+         -o Acquire::http::No-Cache=true \
+         -o Acquire::http::Pipeline-Depth=0 \
+       && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends "${NEED_APT[@]}"; then
+      break
+    fi
+    [ "$try" -eq 2 ] && { echo "[container] apt install failed after 2 tries" >&2; exit 1; }
+    echo "[container] apt retry ($try/2)..."
+    sleep 3
+  done
 fi
 
 if ! command -v rclone >/dev/null 2>&1; then
