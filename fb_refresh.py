@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""One-command zero-prompt Facebook permanent Page token refresher for Authen Dom."""
-import json, os, shutil, sys, urllib.error, urllib.parse, urllib.request
+"""One-command zero-prompt Facebook + Instagram token refresher for Authen Dom (Graph API v27.0)."""
+import json, os, shutil, sys, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
 APP_ID, PAGE_ID, GRAPH = "1898372938164847", "1510166482182362", "https://graph.facebook.com/v27.0"
@@ -9,39 +9,100 @@ if len(sys.argv) < 2:
 
 short_tok = sys.argv[1].strip()
 cfg_dir = Path.home() / ".config/studio"
-fb_path, hub_path = cfg_dir / "fb_page_token.json", cfg_dir / "social_tokens.json"
+fb_path = cfg_dir / "fb_page_token.json"
+ig_path = cfg_dir / "ig_tokens.json"
+hub_path = cfg_dir / "social_tokens.json"
+
 fb_cfg = json.loads(fb_path.read_text())
-hub_cfg = json.loads(hub_path.read_text())
+hub_cfg = json.loads(hub_path.read_text()) if hub_path.exists() else {}
 secret = fb_cfg.get("app_secret", "").strip()
 if not secret:
     sys.exit("[ERROR] app_secret missing from ~/.config/studio/fb_page_token.json")
 
-def api(ep, params):
+def api(ep, params, fatal=True):
     url = f"{GRAPH}/{ep.lstrip('/')}?{urllib.parse.urlencode(params)}"
     try:
         with urllib.request.urlopen(url, timeout=30) as r:
-            return json.loads(r.read().decode())
+            return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        sys.exit(f"[META ERROR {e.code}] {e.read().decode()}")
+        body = e.read().decode("utf-8", "ignore")
+        if fatal:
+            sys.exit(f"[META ERROR {e.code}] {body}")
+        return {"_http_error": e.code, "_body": body}
 
 long_u = api("oauth/access_token", {
-    "grant_type": "fb_exchange_token", "client_id": APP_ID,
-    "client_secret": secret, "fb_exchange_token": short_tok,
+    "grant_type": "fb_exchange_token",
+    "client_id": APP_ID,
+    "client_secret": secret,
+    "fb_exchange_token": short_tok,
 })["access_token"]
-page_tok = api(PAGE_ID, {"fields": "id,name,access_token", "access_token": long_u})["access_token"]
+
+page_res = api(PAGE_ID, {"fields": "id,name,access_token", "access_token": long_u})
+page_tok = page_res["access_token"]
 dbg = api("debug_token", {"input_token": page_tok, "access_token": f"{APP_ID}|{secret}"}).get("data", {})
+dbg_u = api("debug_token", {"input_token": long_u, "access_token": f"{APP_ID}|{secret}"}).get("data", {})
+scopes = dbg.get("scopes") or dbg_u.get("scopes") or fb_cfg.get("scopes", [])
+now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-def patch(d):
-    for k, v in list(d.items()):
-        if isinstance(v, str) and (v.startswith("EAA") or "token" in k.lower()):
-            d[k] = long_u if "user" in k.lower() else page_tok
+for p in (fb_path, hub_path, ig_path):
+    if p.exists():
+        shutil.copy2(p, p.with_suffix(".json.bak"))
+        os.chmod(p.with_suffix(".json.bak"), 0o600)
 
-for p, data in [(fb_path, fb_cfg), (hub_path, hub_cfg)]:
-    shutil.copy2(p, p.with_suffix(".json.bak"))
-    os.chmod(p.with_suffix(".json.bak"), 0o600)
-patch(fb_cfg)
-patch(hub_cfg["facebook"])
-fb_path.write_text(json.dumps(fb_cfg, indent=2) + "\n"); os.chmod(fb_path, 0o600)
-hub_path.write_text(json.dumps(hub_cfg, indent=2) + "\n"); os.chmod(hub_path, 0o600)
+fb_cfg.update({
+    "access_token": page_tok,
+    "page_access_token": page_tok,
+    "page_token": page_tok,
+    "user_access_token": long_u,
+    "scopes": scopes,
+    "updated_at_utc": now_iso,
+})
+hub_cfg.setdefault("facebook", {})
+for k, v in list(hub_cfg["facebook"].items()):
+    if isinstance(v, str) and (v.startswith("EAA") or "token" in k.lower()):
+        hub_cfg["facebook"][k] = long_u if "user" in k.lower() else page_tok
+hub_cfg["facebook"]["page_id"] = PAGE_ID
+hub_cfg["facebook"]["page_access_token"] = page_tok
+hub_cfg["facebook"]["user_access_token"] = long_u
+
+fb_path.write_text(json.dumps(fb_cfg, indent=2) + "\n")
+os.chmod(fb_path, 0o600)
+
 exp = "NEVER" if dbg.get("expires_at") == 0 else dbg.get("expires_at")
-print(f"[OK] Refreshed Authen Dom ({PAGE_ID}) | Valid: {dbg.get('is_valid')} | Expires: {exp}")
+print(f"[FACEBOOK ] OK -> Authen Dom ({PAGE_ID}) | Valid: {dbg.get('is_valid')} | Expires: {exp}")
+print(f"            Scopes: {', '.join(scopes)}")
+
+ig_lookup = api(PAGE_ID, {"fields": "instagram_business_account{id,username,name}", "access_token": long_u}, fatal=False)
+ig_acc = ig_lookup.get("instagram_business_account") if isinstance(ig_lookup, dict) else None
+
+if ig_acc and ig_acc.get("id"):
+    ig_id = str(ig_acc["id"])
+    probe_page = api(ig_id, {"fields": "id,username", "access_token": page_tok}, fatal=False)
+    if "id" in probe_page:
+        ig_tok, tok_kind = page_tok, "PAGE (NEVER EXPIRES)"
+    else:
+        ig_tok, tok_kind = long_u, "USER (~60 DAYS)"
+
+    ig_cfg = {
+        "ig_user_id": ig_id,
+        "username": ig_acc.get("username", ""),
+        "name": ig_acc.get("name", ""),
+        "page_id": PAGE_ID,
+        "graph_version": "v27.0",
+        "access_token": ig_tok,
+        "user_access_token": long_u,
+        "token_type": tok_kind,
+        "scopes": scopes,
+        "updated_at_utc": now_iso,
+    }
+    ig_path.write_text(json.dumps(ig_cfg, indent=2) + "\n")
+    os.chmod(ig_path, 0o600)
+    hub_cfg["instagram"] = ig_cfg
+    print(f"[INSTAGRAM] OK -> @{ig_cfg['username']} (ID: {ig_id}) | Token: {tok_kind}")
+else:
+    print("[INSTAGRAM] Not linked yet — link your IG Professional account to Page 1510166482182362 & include instagram_basic in Graph API Explorer.")
+    if "_body" in ig_lookup:
+        print(f"            Meta detail: {ig_lookup['_body']}")
+
+hub_path.write_text(json.dumps(hub_cfg, indent=2) + "\n")
+os.chmod(hub_path, 0o600)
