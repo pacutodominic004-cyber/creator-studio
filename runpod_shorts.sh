@@ -12,7 +12,7 @@ API_BASE="https://api.runpod.io/v2"
 STATUS_REMOTE="gdrive:Studio/inbox/.runpod_shorts_status.json"
 REMOTE_OUT="gdrive:Studio/exports/After_Nine_Shorts"
 DEFAULT_IMAGE="${RUNPOD_IMAGE:-runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04}"
-DEFAULT_GPUS="NVIDIA RTX A4000,NVIDIA GeForce RTX 3090,NVIDIA RTX A5000,NVIDIA L4,NVIDIA GeForce RTX 4090"
+DEFAULT_GPUS="NVIDIA GeForce RTX 3090,NVIDIA RTX A4000,NVIDIA RTX A5000,NVIDIA L4,NVIDIA GeForce RTX 4090"
 CLOUD_TIER="AUTO"
 MAX_MINS=15
 DISK_GB=40
@@ -424,7 +424,7 @@ for row in "${CANDIDATES[@]}"; do
   if [ "$CODE" = "201" ] || [ "$CODE" = "200" ]; then
     ACTIVE_POD_ID=$(printf '%s' "$BODY" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')
     if [ -n "$ACTIVE_POD_ID" ]; then
-      COST=$(printf '%s' "$BODY" | python3 -c 'import json,sys; print(f"${float(json.load(sys.stdin).get(\"cost\",0)):.3f}/hr")')
+      COST=$(printf '%s' "$BODY" | python3 -c 'import json,sys; d=json.load(sys.stdin); c=d.get("cost") or 0; print("$%.3f/hr" % float(c))')
       echo "-> Created pod ${ACTIVE_POD_ID} on ${gid} (${CLOUD_TIER}, ${COST})"
       break
     fi
