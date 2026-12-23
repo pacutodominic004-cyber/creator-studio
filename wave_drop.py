@@ -22,21 +22,41 @@ SESSIONS = {
     "11": ("#12", "Sun Jan 24", "Nobody_Knows_Me_Like_You",       "Nobody Knows Me Like You",       "Unfiltered midnight honesty built for a quiet drive.",            "#NeoSoul",   "Authen Dom - Nobody Knows Me Like You"),
 }
 
-def attach_fb_comment(title):
+FB_REEL_TARGETS = {
+    "01": ("122097506703595755", "1178312204844822"),
+    "02": ("122097506997595755", "1873939603645357"),
+    "07": ("122097507237595755", "1186431920762944"),
+    "05": ("122097507387595755", "1502999625280876"),
+    "12": ("122097507513595755", "1634328458380751"),
+}
+
+def attach_fb_comment(num, title):
     cfg_path = Path.home() / ".config/studio/fb_page_token.json"
     if not cfg_path.exists():
         return print("[FB COMMENT] Skipped — fb_page_token.json missing.")
     cfg = json.loads(cfg_path.read_text())
     page_id = str(cfg.get("page_id", "1510166482182362"))
     tok = next((v for k, v in cfg.items() if isinstance(v, str) and v.startswith("EAA") and "user" not in k.lower()), "")
-    url = f"https://graph.facebook.com/v27.0/{page_id}/published_posts?fields=id,message&limit=10&access_token={urllib.parse.quote(tok)}"
-    try:
-        posts = json.loads(urllib.request.urlopen(url, timeout=30).read().decode("utf-8")).get("data", [])
-    except Exception as e:
-        return print(f"[FB COMMENT] Query failed (check VPN): {e}")
-    match = next((p["id"] for p in posts if title.lower() in (p.get("message") or "").lower()), None)
-    if not match:
-        return print(f"[FB COMMENT] Scheduled Reel for '{title}' not live yet — run '--only fb' after 5:30 PM EAT.")
+    match = None
+    if num in FB_REEL_TARGETS:
+        post_id, vid_id = FB_REEL_TARGETS[num]
+        chk = f"https://graph.facebook.com/v27.0/{vid_id}?fields=published,scheduled_publish_time&access_token={urllib.parse.quote(tok)}"
+        try:
+            info = json.loads(urllib.request.urlopen(chk, timeout=25).read().decode("utf-8"))
+        except Exception as e:
+            return print(f"[FB COMMENT] Could not check Reel {vid_id} (check VPN): {e}")
+        if not info.get("published"):
+            return print(f"[FB COMMENT] Reel {vid_id} is still scheduled ({info.get('scheduled_publish_time', '5:30 PM EAT')}) — run: wavedrop {num} --only fb after 5:35 PM EAT.")
+        match = f"{page_id}_{post_id}"
+    else:
+        url = f"https://graph.facebook.com/v27.0/{page_id}/published_posts?fields=id,message,permalink_url&limit=10&access_token={urllib.parse.quote(tok)}"
+        try:
+            posts = json.loads(urllib.request.urlopen(url, timeout=30).read().decode("utf-8")).get("data", [])
+        except Exception as e:
+            return print(f"[FB COMMENT] Query failed (check VPN): {e}")
+        match = next((x["id"] for x in posts if "/reel/" in (x.get("permalink_url") or "") and title.lower() in (x.get("message") or "").lower()), None)
+        if not match:
+            return print(f"[FB COMMENT] Live Reel for '{title}' not found yet — run: wavedrop {num} --only fb after 5:35 PM EAT.")
     msg = f"Listen to '{title}' inside the full 12-track AFTER NINE album (38 min, 4K Lyric Cinema) on YouTube:\n{YT_FULL}\n\nMore sessions: https://youtube.com/@authendom"
     req = urllib.request.Request(
         f"https://graph.facebook.com/v27.0/{match}/comments",
@@ -48,7 +68,6 @@ def attach_fb_comment(title):
         print(f"[FACEBOOK ] OK -> Comment #1 attached to {match} | Comment ID: {res.get('id')}")
     except urllib.error.HTTPError as e:
         print(f"[FB COMMENT ERROR {e.code}] {e.read().decode('utf-8', 'ignore')}")
-
 def main():
     ap = argparse.ArgumentParser(description="12-track, 5-platform dispatcher for AFTER NINE SESSIONS")
     ap.add_argument("track", nargs="?", help="Track number 01..12")
@@ -91,7 +110,7 @@ def main():
     if "tt" in plats:
         subprocess.run(["python3", os.path.expanduser("~/studio/scripts/tiktok_poster.py"), "--video", str(clip)], check=False)
     if "fb" in plats:
-        attach_fb_comment(title)
+        attach_fb_comment(num, title)
 
     print(f"\n--- TIKTOK CAPTION (Inbox -> System Notifications) ---\n{tt_cap}")
     print(f"\n--- YOUTUBE SHORTS METADATA ---\nFILE          : {clip}\nTITLE         : {title} — Authen Dom | Late Night Soul R&B #Shorts #AfterNine\nRELATED VIDEO : {rel}")
