@@ -5,13 +5,12 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import requests
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from ig_reel_helper import fetch_ig_identity, load_ig_creds, publish_ig_reel
+from ig_reel_helper import fetch_ig_identity, load_ig_creds, make_meta_session, publish_ig_reel
 
 EAT = timezone(timedelta(hours=3))
 CONFIG_DIR = Path.home() / ".config" / "studio"
@@ -58,11 +57,12 @@ def load_creds(target="authen"):
     return cfg, page_id, token, ver, page_name
 
 
-def resolve_page_name(page_id, token, ver, cached_name=""):
+def resolve_page_name(page_id, token, ver, cached_name="", session=None):
     if cached_name:
         return cached_name
+    sess = session or make_meta_session()
     try:
-        r = requests.get(
+        r = sess.get(
             f"https://graph.facebook.com/{ver}/{page_id}",
             params={"fields": "name", "access_token": token},
             timeout=15,
@@ -74,8 +74,8 @@ def resolve_page_name(page_id, token, ver, cached_name=""):
     return "Unknown Page"
 
 
-def announce_target(page_name, page_id, token, ver):
-    resolved = resolve_page_name(page_id, token, ver, page_name)
+def announce_target(page_name, page_id, token, ver, session=None):
+    resolved = resolve_page_name(page_id, token, ver, page_name, session=session)
     print(f"[TARGET] Facebook Page: {resolved} ({page_id})")
 
 
@@ -97,9 +97,10 @@ def parse_schedule_eat(val):
     return ts
 
 
-def whoami(target, cfg, page_id, token, ver, page_name=""):
+def whoami(target, cfg, page_id, token, ver, page_name="", session=None):
+    sess = session or make_meta_session()
     base = f"https://graph.facebook.com/{ver}"
-    data = requests.get(
+    data = sess.get(
         f"{base}/{page_id}",
         params={
             "fields": "id,name,username,instagram_business_account{id,username},connected_instagram_account{id,username}",
@@ -109,7 +110,7 @@ def whoami(target, cfg, page_id, token, ver, page_name=""):
     ).json()
     if "error" in data:
         # Fallback if IG fields are unavailable on the token scopes
-        data = requests.get(
+        data = sess.get(
             f"{base}/{page_id}",
             params={"fields": "id,name,username", "access_token": token},
             timeout=30,
@@ -132,7 +133,12 @@ def whoami(target, cfg, page_id, token, ver, page_name=""):
         if not ig_id:
             ig_id = ig_creds["ig_user_id"]
         if not ig_user:
-            live_ig = fetch_ig_identity(ig_creds["ig_user_id"], ig_creds["token"], ig_creds["graph_version"])
+            live_ig = fetch_ig_identity(
+                ig_creds["ig_user_id"],
+                ig_creds["token"],
+                ig_creds["graph_version"],
+                session=sess,
+            )
             ig_user = (live_ig or {}).get("username") or ig_creds.get("username") or ""
 
     if ig_id and ig_user:
@@ -151,9 +157,10 @@ def whoami(target, cfg, page_id, token, ver, page_name=""):
     print(f"         Linked IG   : {ig_disp}")
 
 
-def test_connection(cfg, page_id, token, ver):
+def test_connection(cfg, page_id, token, ver, session=None):
+    sess = session or make_meta_session()
     base = f"https://graph.facebook.com/{ver}"
-    r = requests.get(
+    r = sess.get(
         f"{base}/{page_id}",
         params={"fields": "id,name,followers_count,fan_count,link", "access_token": token},
         timeout=30,
@@ -168,7 +175,7 @@ def test_connection(cfg, page_id, token, ver):
     app_id = cfg.get("app_id")
     app_secret = cfg.get("app_secret")
     if app_id and app_secret:
-        dbg = requests.get(
+        dbg = sess.get(
             f"{base}/debug_token",
             params={"input_token": token, "access_token": f"{app_id}|{app_secret}"},
             timeout=30,
@@ -177,8 +184,9 @@ def test_connection(cfg, page_id, token, ver):
         print(f"           Token Type: {dbg.get('type')} | Expires: {exp} | Scopes: {', '.join(dbg.get('scopes', []))}")
 
 
-def post_text(page_id, token, ver, text, link=None, sched_ts=None, page_name=""):
-    announce_target(page_name, page_id, token, ver)
+def post_text(page_id, token, ver, text, link=None, sched_ts=None, page_name="", session=None):
+    sess = session or make_meta_session()
+    announce_target(page_name, page_id, token, ver, session=sess)
     base = f"https://graph.facebook.com/{ver}"
     payload = {"message": text, "access_token": token}
     if link:
@@ -186,38 +194,40 @@ def post_text(page_id, token, ver, text, link=None, sched_ts=None, page_name="")
     if sched_ts:
         payload["published"] = "false"
         payload["scheduled_publish_time"] = sched_ts
-    r = requests.post(f"{base}/{page_id}/feed", data=payload, timeout=60).json()
+    r = sess.post(f"{base}/{page_id}/feed", data=payload, timeout=60).json()
     if "error" in r:
         print(f"[ERROR] {r['error']}")
         sys.exit(1)
     print(f"[OK] Post created | ID: {r.get('id')}")
 
 
-def post_photo(page_id, token, ver, photo_path, text="", sched_ts=None, page_name=""):
+def post_photo(page_id, token, ver, photo_path, text="", sched_ts=None, page_name="", session=None):
     p = Path(photo_path).expanduser()
     if not p.exists():
         print(f"[ERROR] Photo not found: {p}")
         sys.exit(1)
-    announce_target(page_name, page_id, token, ver)
+    sess = session or make_meta_session()
+    announce_target(page_name, page_id, token, ver, session=sess)
     base = f"https://graph.facebook.com/{ver}"
     payload = {"caption": text, "access_token": token}
     if sched_ts:
         payload["published"] = "false"
         payload["scheduled_publish_time"] = sched_ts
     with p.open("rb") as f:
-        r = requests.post(f"{base}/{page_id}/photos", data=payload, files={"source": f}, timeout=120).json()
+        r = sess.post(f"{base}/{page_id}/photos", data=payload, files={"source": f}, timeout=120).json()
     if "error" in r:
         print(f"[ERROR] {r['error']}")
         sys.exit(1)
     print(f"[OK] Photo posted | ID: {r.get('post_id') or r.get('id')}")
 
 
-def post_video(page_id, token, ver, video_path, title="", text="", sched_ts=None, page_name=""):
+def post_video(page_id, token, ver, video_path, title="", text="", sched_ts=None, page_name="", session=None):
     p = Path(video_path).expanduser()
     if not p.exists():
         print(f"[ERROR] Video not found: {p}")
         sys.exit(1)
-    announce_target(page_name, page_id, token, ver)
+    sess = session or make_meta_session()
+    announce_target(page_name, page_id, token, ver, session=sess)
     url = f"https://graph-video.facebook.com/{ver}/{page_id}/videos"
     payload = {"description": text, "access_token": token}
     if title:
@@ -227,7 +237,7 @@ def post_video(page_id, token, ver, video_path, title="", text="", sched_ts=None
         payload["scheduled_publish_time"] = sched_ts
     print(f"[UPLOAD] Uploading video ({p.stat().st_size / (1024*1024):.1f} MB)...")
     with p.open("rb") as f:
-        r = requests.post(url, data=payload, files={"source": f}, timeout=600).json()
+        r = sess.post(url, data=payload, files={"source": f}, timeout=600).json()
     if "error" in r:
         print(f"[ERROR] {r['error']}")
         sys.exit(1)
@@ -257,7 +267,8 @@ def _summarize_copyright(cp_info):
     return cp_state, warnings
 
 
-def poll_reel_status(video_id, token, ver, draft=False, scheduled=False, interval=5, timeout_s=90):
+def poll_reel_status(video_id, token, ver, draft=False, scheduled=False, interval=5, timeout_s=90, session=None):
+    sess = session or make_meta_session()
     base = f"https://graph.facebook.com/{ver}"
     fields = "status,copyright_check_information"
     max_polls = max(1, timeout_s // interval)
@@ -265,14 +276,14 @@ def poll_reel_status(video_id, token, ver, draft=False, scheduled=False, interva
 
     for attempt in range(1, max_polls + 1):
         time.sleep(interval)
-        res = requests.get(
+        res = sess.get(
             f"{base}/{video_id}",
             params={"fields": fields, "access_token": token},
             timeout=30,
         ).json()
         if "error" in res and "copyright_check_information" in fields:
             fields = "status"
-            res = requests.get(
+            res = sess.get(
                 f"{base}/{video_id}",
                 params={"fields": fields, "access_token": token},
                 timeout=30,
@@ -304,7 +315,7 @@ def poll_reel_status(video_id, token, ver, draft=False, scheduled=False, interva
                 return
 
 
-def post_reel(page_id, token, ver, reel_path, text="", sched_ts=None, draft=False, ai_generated=False, page_name=""):
+def post_reel(page_id, token, ver, reel_path, text="", sched_ts=None, draft=False, ai_generated=False, page_name="", session=None):
     if draft and sched_ts:
         print("[ERROR] --draft cannot be combined with --schedule.")
         sys.exit(1)
@@ -313,12 +324,13 @@ def post_reel(page_id, token, ver, reel_path, text="", sched_ts=None, draft=Fals
         print(f"[ERROR] Reel not found: {p}")
         sys.exit(1)
 
-    announce_target(page_name, page_id, token, ver)
+    sess = session or make_meta_session()
+    announce_target(page_name, page_id, token, ver, session=sess)
     file_size = p.stat().st_size
     base = f"https://graph.facebook.com/{ver}"
 
     print("[1/4] Initializing Facebook Reel upload session...")
-    start = requests.post(
+    start = sess.post(
         f"{base}/{page_id}/video_reels",
         params={"upload_phase": "start", "access_token": token},
         timeout=60,
@@ -337,7 +349,7 @@ def post_reel(page_id, token, ver, reel_path, text="", sched_ts=None, draft=Fals
         "file_size": str(file_size),
     }
     with p.open("rb") as f:
-        up = requests.post(upload_url, headers=headers, data=f, timeout=600).json()
+        up = sess.post(upload_url, headers=headers, data=f, timeout=600).json()
     if not up.get("success", False):
         print(f"[ERROR] Reel binary upload failed: {up}")
         sys.exit(1)
@@ -356,20 +368,21 @@ def post_reel(page_id, token, ver, reel_path, text="", sched_ts=None, draft=Fals
     if ai_generated:
         finish_params["is_ai_generated"] = "true"
 
-    fin = requests.post(f"{base}/{page_id}/video_reels", params=finish_params, timeout=120).json()
+    fin = sess.post(f"{base}/{page_id}/video_reels", params=finish_params, timeout=120).json()
     if "error" in fin:
         print(f"[ERROR] Reel finish failed: {fin}")
         sys.exit(1)
 
     label = "saved as DRAFT" if draft else ("scheduled" if sched_ts else "published")
     print(f"[OK] Reel {label} | Video ID: {video_id} | Response: {fin}")
-    poll_reel_status(video_id, token, ver, draft=draft, scheduled=bool(sched_ts))
+    poll_reel_status(video_id, token, ver, draft=draft, scheduled=bool(sched_ts), session=sess)
     return video_id
 
 
-def list_recent(page_id, token, ver, limit=5):
+def list_recent(page_id, token, ver, limit=5, session=None):
+    sess = session or make_meta_session()
     base = f"https://graph.facebook.com/{ver}"
-    r = requests.get(
+    r = sess.get(
         f"{base}/{page_id}/published_posts",
         params={
             "fields": "id,message,created_time,permalink_url",
@@ -392,10 +405,11 @@ def list_recent(page_id, token, ver, limit=5):
         print(f"   {post.get('permalink_url', '')}")
 
 
-def delete_post(page_id, token, ver, post_id, page_name=""):
-    announce_target(page_name, page_id, token, ver)
+def delete_post(page_id, token, ver, post_id, page_name="", session=None):
+    sess = session or make_meta_session()
+    announce_target(page_name, page_id, token, ver, session=sess)
     base = f"https://graph.facebook.com/{ver}"
-    r = requests.delete(f"{base}/{post_id}", params={"access_token": token}, timeout=30).json()
+    r = sess.delete(f"{base}/{post_id}", params={"access_token": token}, timeout=30).json()
     if r.get("success"):
         print(f"[OK] Deleted post {post_id}")
     else:
@@ -417,26 +431,70 @@ def main():
     ap.add_argument("--draft", action="store_true", help="Finalize --reel as video_state=DRAFT")
     ap.add_argument("--ai-generated", action="store_true", help="Pass is_ai_generated=true when finalizing --reel")
     ap.add_argument("--ig-reel", action="store_true", help="Also publish --reel to linked Instagram account via resumable upload")
+    ap.add_argument("--ig-only", action="store_true", help="Skip Facebook and publish --reel ONLY to the target's linked Instagram account")
     ap.add_argument("--schedule", default=None, help="Schedule time in EAT 'YYYY-MM-DD HH:MM' or Unix timestamp")
     ap.add_argument("--recent", nargs="?", const=5, type=int, help="List N recent Page posts")
     ap.add_argument("--delete", default=None, help="Delete a Page post by ID")
     args = ap.parse_args()
 
-    cfg, page_id, token, ver, page_name = load_creds(args.target)
-    sched_ts = parse_schedule_eat(args.schedule)
-
     if args.ig_reel and not args.reel:
         print("[ERROR] --ig-reel must be used alongside --reel <path.mp4>.")
         sys.exit(1)
+    if args.ig_only and not args.reel:
+        print("[ERROR] --ig-only must be used alongside --reel <path.mp4>.")
+        sys.exit(1)
+    if args.ig_only and (args.draft or args.schedule):
+        print("[ERROR] --ig-only cannot be combined with --draft or --schedule.")
+        sys.exit(1)
+
+    if args.ig_only:
+        session = make_meta_session()
+        ig_creds = load_ig_creds(args.target)
+        ig_user_id = ig_creds["ig_user_id"]
+        ig_username = ig_creds.get("username") or ""
+        if not ig_username:
+            live_ig = fetch_ig_identity(
+                ig_user_id,
+                ig_creds["token"],
+                ig_creds["graph_version"],
+                session=session,
+            )
+            ig_username = (live_ig or {}).get("username") or ""
+            if ig_username:
+                ig_creds["username"] = ig_username
+        ig_label = f"@{ig_username} ({ig_user_id})" if ig_username else f"({ig_user_id})"
+        print(f"[TARGET] Instagram ONLY: {ig_label}")
+        publish_ig_reel(ig_creds, args.reel, caption=args.text, session=session)
+        return
+
+    cfg, page_id, token, ver, page_name = load_creds(args.target)
+    sched_ts = parse_schedule_eat(args.schedule)
+
+    has_action = any([
+        args.whoami,
+        args.test,
+        args.recent is not None,
+        args.delete,
+        args.reel,
+        args.video,
+        args.photo,
+        args.text,
+        args.link,
+    ])
+    if not has_action:
+        ap.print_help()
+        return
+
+    session = make_meta_session()
 
     if args.whoami:
-        whoami(args.target, cfg, page_id, token, ver, page_name)
+        whoami(args.target, cfg, page_id, token, ver, page_name, session=session)
     elif args.test:
-        test_connection(cfg, page_id, token, ver)
+        test_connection(cfg, page_id, token, ver, session=session)
     elif args.recent is not None:
-        list_recent(page_id, token, ver, args.recent)
+        list_recent(page_id, token, ver, args.recent, session=session)
     elif args.delete:
-        delete_post(page_id, token, ver, args.delete, page_name)
+        delete_post(page_id, token, ver, args.delete, page_name, session=session)
     elif args.reel:
         post_reel(
             page_id,
@@ -448,18 +506,17 @@ def main():
             draft=args.draft,
             ai_generated=args.ai_generated,
             page_name=page_name,
+            session=session,
         )
         if args.ig_reel:
             ig_creds = load_ig_creds(args.target)
-            publish_ig_reel(ig_creds, args.reel, caption=args.text)
+            publish_ig_reel(ig_creds, args.reel, caption=args.text, session=session)
     elif args.video:
-        post_video(page_id, token, ver, args.video, args.title, args.text, sched_ts, page_name=page_name)
+        post_video(page_id, token, ver, args.video, args.title, args.text, sched_ts, page_name=page_name, session=session)
     elif args.photo:
-        post_photo(page_id, token, ver, args.photo, args.text, sched_ts, page_name=page_name)
+        post_photo(page_id, token, ver, args.photo, args.text, sched_ts, page_name=page_name, session=session)
     elif args.text or args.link:
-        post_text(page_id, token, ver, args.text, args.link, sched_ts, page_name=page_name)
-    else:
-        ap.print_help()
+        post_text(page_id, token, ver, args.text, args.link, sched_ts, page_name=page_name, session=session)
 
 
 if __name__ == "__main__":
