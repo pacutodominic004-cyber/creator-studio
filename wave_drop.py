@@ -68,12 +68,50 @@ def attach_fb_comment(num, title):
         print(f"[FACEBOOK ] OK -> Comment #1 attached to {match} | Comment ID: {res.get('id')}")
     except urllib.error.HTTPError as e:
         print(f"[FB COMMENT ERROR {e.code}] {e.read().decode('utf-8', 'ignore')}")
+import shutil, socket
+
+def ensure_proxy(no_proxy=False):
+    keys = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")
+    if no_proxy:
+        for k in keys:
+            os.environ.pop(k, None)
+        return print("[PROXY] Direct mode (--no-proxy)")
+    try:
+        with socket.create_connection(("127.0.0.1", 2080), timeout=2):
+            pass
+    except OSError:
+        raise SystemExit(
+            "[ERROR] SingBox proxy (127.0.0.1:2080) is not listening.\n"
+            "Turn on SingBox (Rule mode) and retry, or pass --no-proxy to upload directly."
+        )
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        os.environ[k] = "http://127.0.0.1:2080"
+    print("[PROXY] SingBox 127.0.0.1:2080 OK")
+
+def ensure_scrub(clip, no_scrub=False):
+    if no_scrub:
+        return print("[SCRUB] Skipped (--no-scrub)")
+    if shutil.which("scrub"):
+        subprocess.run(["scrub", str(clip)], check=True)
+        return
+    tmp = clip.with_name(f"{clip.stem}.clean{clip.suffix}")
+    subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(clip),
+        "-map", "0:v", "-map", "0:a?", "-map_metadata", "-1", "-map_chapters", "-1",
+        "-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact",
+        "-movflags", "+faststart", "-c", "copy", str(tmp)
+    ], check=True)
+    os.replace(tmp, clip)
+    print(f"[CLEAN VIDEO] {clip}")
+
 def main():
     ap = argparse.ArgumentParser(description="12-track, 5-platform dispatcher for AFTER NINE SESSIONS")
     ap.add_argument("track", nargs="?", help="Track number 01..12")
     ap.add_argument("--list", action="store_true", help="List all 12 sessions & target dates")
     ap.add_argument("--only", default="tg,bsky,ig,tt,fb", help="Subset of tg,bsky,ig,tt,fb")
     ap.add_argument("--trial-ig", action="store_true", help="Publish IG Reel as a non-follower Trial Reel")
+    ap.add_argument("--no-proxy", action="store_true", help="Skip 127.0.0.1:2080 check and upload directly")
+    ap.add_argument("--no-scrub", action="store_true", help="Skip automatic metadata scrubbing")
     args = ap.parse_args()
 
     if args.list or not args.track:
@@ -95,6 +133,9 @@ def main():
     ig_cap = f"{hook}\n\n'{title}' — AFTER NINE SESSIONS {ep} from our 12-track Late-Night Soul & R&B album (full 38-min 4K Lyric Cinema linked in bio / YouTube @authendom).\n\nDrop '09:00' below if you're listening with headphones tonight.\n\n#AuthenDom #AfterNine #LateNightRnB #SoulMusic {tag} #RnBReels"
     tt_cap = f"AFTER NINE SESSIONS {ep} — {title}. {hook} Full 4K album on YouTube (@authendom). Drop 09:00 if you're listening with headphones. #AuthenDom #AfterNine #LateNightRnB #SoulMusic {tag}"
 
+    ensure_proxy(args.no_proxy)
+    if plats != {"fb"}:
+        ensure_scrub(clip, args.no_scrub)
     print(f"\n=== DROPPING AFTER NINE SESSIONS {ep} — {title} ({','.join(sorted(plats))}) ===")
     hub = [p for p in ("tg", "bsky") if p in plats]
     if hub:

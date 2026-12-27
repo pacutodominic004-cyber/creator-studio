@@ -577,16 +577,22 @@ def expand_image_tasks(cfg: dict):
             fmt = str(item.get("format", base_fmt)).lower().lstrip(".")
             ext = "jpg" if fmt in ("jpg", "jpeg") else "png"
             fname = str(item.get("filename") or f"{slug}_{ts}_{idx:02d}.{ext}")
+            ov = dict(item.get("overlay") or {})
+            for _k in ("tag", "headline", "subline", "footer", "align", "headline_size", "subline_size", "scrim", "focal_position", "save_raw", "canvas_size"):
+                if _k in item and _k not in ov:
+                    ov[_k] = item[_k]
             tasks.append(
                 {
                     "prompt": str(item["prompt"]).strip(),
                     "negative_prompt": str(item.get("negative_prompt", base_neg)),
                     "width": w,
                     "height": h,
+                    "aspect": item_aspect or default_aspect,
                     "steps": int(item.get("steps", base_steps)),
                     "guidance_scale": float(item.get("guidance_scale", base_cfg)),
                     "seed": item.get("seed"),
                     "filename": fname,
+                    "overlay": ov if any(ov.get(_k) for _k in ("tag", "headline", "subline", "footer")) else None,
                 }
             )
     elif isinstance(cfg.get("prompts"), list) and cfg["prompts"]:
@@ -632,6 +638,148 @@ def expand_image_tasks(cfg: dict):
     return tasks
 
 
+_AUTHEN_CANVAS = {"4:5": (1080, 1350), "9:16": (1080, 1920), "1:1": (1080, 1080), "16:9": (1920, 1080)}
+
+def _scrub_save_pil(im, out_path: str, quality: int = 96) -> None:
+    from PIL import Image
+    rgb = im.convert("RGB")
+    clean = Image.new("RGB", rgb.size)
+    clean.paste(rgb)
+    low = out_path.lower()
+    if low.endswith(".jpg") or low.endswith(".jpeg"):
+        clean.save(out_path, format="JPEG", quality=quality, subsampling=0, optimize=True)
+    else:
+        clean.save(out_path, format="PNG", optimize=True)
+
+def _ensure_authen_fonts(work_root: str) -> str:
+    import re as _re
+    import urllib.request as _ureq
+    fdir = os.path.join(work_root, "authen_fonts")
+    os.makedirs(fdir, exist_ok=True)
+    specs = {
+        "Syne-Bold.ttf": "https://fonts.googleapis.com/css2?family=Syne:wght@700",
+        "SpaceGrotesk-Regular.ttf": "https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400",
+        "Syncopate-Bold.ttf": "https://fonts.googleapis.com/css2?family=Syncopate:wght@700",
+    }
+    for name, url in specs.items():
+        dst = os.path.join(fdir, name)
+        if os.path.isfile(dst) and os.path.getsize(dst) > 1024:
+            continue
+        req = _ureq.Request(url, headers={"User-Agent": "curl/8.0"})
+        css = _ureq.urlopen(req, timeout=25).read().decode("utf-8")
+        ttfs = _re.findall(r"url\((https://fonts\.gstatic\.com/[^)]+\.ttf)\)", css)
+        if not ttfs:
+            raise RuntimeError(f"Could not resolve TTF font URL for {name}")
+        with open(dst, "wb") as fh:
+            fh.write(_ureq.urlopen(ttfs[-1], timeout=25).read())
+    return fdir
+
+def _apply_authen_overlay(img, ov: dict, aspect: str, font_dir: str):
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+    resamp = getattr(Image, "Resampling", Image)
+    cs = ov.get("canvas_size")
+    w, h = (int(cs[0]), int(cs[1])) if isinstance(cs, (list, tuple)) and len(cs) == 2 else _AUTHEN_CANVAS.get(aspect, (1080, 1350))
+    fp = ov.get("focal_position", "bottom")
+    if isinstance(fp, (list, tuple)) and len(fp) == 2:
+        center = (float(fp[0]), float(fp[1]))
+    elif fp == "top":
+        center = (0.5, 0.15)
+    elif fp == "center":
+        center = (0.5, 0.5)
+    else:
+        center = (0.5, 0.85)
+
+    im = ImageOps.fit(img.convert("RGBA"), (w, h), method=resamp.LANCZOS, centering=center)
+    scrim = float(ov.get("scrim", 0.96))
+    footer = str(ov.get("footer") or "").strip()
+
+    strip = Image.new("RGBA", (1, h), (0, 0, 0, 0))
+    px = strip.load()
+    top_end = int(h * 0.64)
+    for y in range(top_end):
+        t = y / max(1, top_end)
+        if t < 0.40:
+            a = scrim - (scrim - min(scrim, 0.92)) * (t / 0.40)
+        elif t < 0.70:
+            a = min(scrim, 0.92) - (min(scrim, 0.92) - 0.52) * ((t - 0.40) / 0.30)
+        else:
+            a = 0.52 * (1.0 - (t - 0.70) / 0.30)
+        px[0, y] = (11, 11, 15, max(0, min(255, int(a * 255))))
+    if footer:
+        bot_start = int(h * 0.78)
+        for y in range(bot_start, h):
+            t = (y - bot_start) / max(1, h - bot_start)
+            a = int(0.92 * (t ** 1.3) * 255)
+            px[0, y] = (11, 11, 15, max(px[0, y][3], min(255, a)))
+    im = Image.alpha_composite(im, strip.resize((w, h), resamp.NEAREST))
+
+    draw = ImageDraw.Draw(im)
+    align = "center" if str(ov.get("align", "left")).lower() == "center" else "left"
+    tall, wide = h >= 1700, w > h
+    pad_x = 120 if wide else 88
+    max_w = w - pad_x * 2
+    y = 195 if tall else (96 if wide else 108)
+    gold, ivory, sub_col = (242, 198, 118, 255), (246, 242, 235, 255), (246, 242, 235, 214)
+
+    f_tag = ImageFont.truetype(os.path.join(font_dir, "Syncopate-Bold.ttf"), 22 if wide else 24)
+    f_h1 = ImageFont.truetype(os.path.join(font_dir, "Syne-Bold.ttf"), int(ov.get("headline_size", 72 if wide else 64)))
+    f_sub = ImageFont.truetype(os.path.join(font_dir, "SpaceGrotesk-Regular.ttf"), int(ov.get("subline_size", 28 if wide else 30)))
+    f_foot = ImageFont.truetype(os.path.join(font_dir, "SpaceGrotesk-Regular.ttf"), 26)
+
+    def wrap_px(text, font, lim):
+        lines = []
+        for para in str(text).split("\n"):
+            words = para.split()
+            if not words:
+                lines.append("")
+                continue
+            cur = words[0]
+            for wd in words[1:]:
+                cand = f"{cur} {wd}"
+                if draw.textlength(cand, font=font) <= lim:
+                    cur = cand
+                else:
+                    lines.append(cur)
+                    cur = wd
+            lines.append(cur)
+        return lines
+
+    tag = str(ov.get("tag") or "").strip().upper()
+    if tag:
+        tr = 5
+        ws = [draw.textlength(c, font=f_tag) for c in tag]
+        tot = sum(ws) + tr * max(len(tag) - 1, 0)
+        cx = (w - tot) / 2 if align == "center" else pad_x
+        for c, cw in zip(tag, ws):
+            draw.text((cx, y), c, font=f_tag, fill=gold)
+            cx += cw + tr
+        y += 58
+
+    h1 = str(ov.get("headline") or "").strip()
+    if h1:
+        step_h = int(f_h1.size * 1.12)
+        for ln in wrap_px(h1, f_h1, max_w):
+            lw = draw.textlength(ln, font=f_h1)
+            tx = (w - lw) / 2 if align == "center" else pad_x
+            draw.text((tx, y), ln, font=f_h1, fill=ivory)
+            y += step_h
+        y += 22
+
+    sub = str(ov.get("subline") or "").strip()
+    if sub:
+        step_s = int(f_sub.size * 1.42)
+        for ln in wrap_px(sub, f_sub, max_w):
+            lw = draw.textlength(ln, font=f_sub)
+            tx = (w - lw) / 2 if align == "center" else pad_x
+            draw.text((tx, y), ln, font=f_sub, fill=sub_col)
+            y += step_s
+
+    if footer:
+        fw = draw.textlength(footer, font=f_foot)
+        draw.text(((w - fw) / 2, h - (135 if tall else 68)), footer, font=f_foot, fill=gold)
+    return im
+
+
 def run_images_mode(args, reporter: StatusReporter, work_root: str) -> None:
     job_remote = resolve_image_job_remote(args.job_json)
     job_local = os.path.join(work_root, "image_job.json")
@@ -655,18 +803,50 @@ def run_images_mode(args, reporter: StatusReporter, work_root: str) -> None:
     )
     tasks = expand_image_tasks(cfg)
 
-    reporter.update("installing", "Ensuring diffusers, transformers, accelerate, safetensors, pillow")
-    ensure_pip_packages(
-        [
-            ("diffusers", "diffusers==0.31.0"),
-            ("transformers", "transformers==4.46.3"),
-            ("accelerate", "accelerate==1.1.1"),
-            ("safetensors", "safetensors==0.4.5"),
-            ("huggingface_hub", "huggingface_hub==0.26.5"),
-            ("hf_transfer", "hf_transfer"),
-            ("PIL", "pillow"),
-        ]
-    )
+    is_zimage = "z-image" in model_id.lower()
+    if is_zimage:
+        import importlib.metadata
+        import re as _re
+
+        reporter.update("installing", "Installing Z-Image-Turbo diffusers runtime (PyTorch locked)")
+        c_path = os.path.join(work_root, "zimage_torch_constraints.txt")
+        c_lines = []
+        for lpkg in ("torch", "torchvision", "torchaudio", "numpy"):
+            try:
+                v = importlib.metadata.version(lpkg)
+                m = _re.match(r"^(\d+)\.(\d+)", v)
+                if m:
+                    maj, mn = int(m.group(1)), int(m.group(2))
+                    c_lines.append(
+                        "numpy>=1.24.0,<2.0.0" if (lpkg == "numpy" and maj == 1)
+                        else f"{lpkg}>={maj}.{mn}.0,<{maj}.{mn + 1}.0"
+                    )
+            except importlib.metadata.PackageNotFoundError:
+                pass
+        with open(c_path, "w", encoding="utf-8") as cf:
+            cf.write("\n".join(c_lines) + "\n")
+        run_cmd([
+            sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir",
+            "-c", c_path,
+            "diffusers==0.36.0",
+            "transformers>=4.51.0,<5.0.0",
+            "accelerate>=1.2.0,<1.16.0",
+            "huggingface_hub>=0.34.0,<1.0.0",
+            "hf_transfer", "safetensors", "sentencepiece", "pillow",
+        ], check=True)
+    else:
+        reporter.update("installing", "Ensuring diffusers, transformers, accelerate, safetensors, pillow")
+        ensure_pip_packages(
+            [
+                ("diffusers", "diffusers==0.31.0"),
+                ("transformers", "transformers==4.46.3"),
+                ("accelerate", "accelerate==1.1.1"),
+                ("safetensors", "safetensors==0.4.5"),
+                ("huggingface_hub", "huggingface_hub==0.26.5"),
+                ("hf_transfer", "hf_transfer"),
+                ("PIL", "pillow"),
+            ]
+        )
     if importlib.util.find_spec("hf_transfer") is not None:
         os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 
@@ -674,34 +854,90 @@ def run_images_mode(args, reporter: StatusReporter, work_root: str) -> None:
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     reporter.update("loading_model", f"Loading {model_id} on {dev.upper()}")
-    pipe = load_realvis_pipeline(model_id, hf_cache, dev)
+    if is_zimage:
+        import re as _re
+        import torch.nn.functional as _F
+
+        _tm = _re.match(r"^(\d+)\.(\d+)", torch.__version__)
+        if _tm and (int(_tm.group(1)), int(_tm.group(2))) < (2, 5):
+            _orig_sdpa = _F.scaled_dot_product_attention
+
+            def _compat_sdpa(query, key, value, *args, **kwargs):
+                if kwargs.pop("enable_gqa", False) and key.shape[-3] != query.shape[-3]:
+                    rep = query.shape[-3] // key.shape[-3]
+                    key = key.repeat_interleave(rep, dim=-3)
+                    value = value.repeat_interleave(rep, dim=-3)
+                return _orig_sdpa(query, key, value, *args, **kwargs)
+
+            _F.scaled_dot_product_attention = _compat_sdpa
+
+        from diffusers import ZImagePipeline
+        pipe = ZImagePipeline.from_pretrained(
+            model_id,
+            torch_dtype=torch.bfloat16,
+            cache_dir=hf_cache,
+            low_cpu_mem_usage=False,
+        )
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3) if torch.cuda.is_available() else 0
+        if vram_gb >= 20:
+            pipe.to("cuda")
+        else:
+            pipe.enable_model_cpu_offload()
+    else:
+        pipe = load_realvis_pipeline(model_id, hf_cache, dev)
 
     uploaded = []
     total = len(tasks)
     for idx, t in enumerate(tasks, 1):
         seed = int(t["seed"]) if t["seed"] is not None else int.from_bytes(os.urandom(4), "big")
-        reporter.update(
-            "generating",
-            f"Generating image {idx}/{total} ({t['width']}x{t['height']}, steps={t['steps']}, seed={seed})",
-        )
-        gen = torch.Generator(device=dev).manual_seed(seed)
-        img = pipe(
-            prompt=t["prompt"],
-            negative_prompt=t["negative_prompt"],
-            width=t["width"],
-            height=t["height"],
-            num_inference_steps=t["steps"],
-            guidance_scale=t["guidance_scale"],
-            generator=gen,
-        ).images[0]
+        if is_zimage:
+            steps = int(t.get("steps") or 9)
+            cfg_val = 0.0
+            reporter.update(
+                "generating",
+                f"[Z-Image-Turbo] Image {idx}/{total} ({t['width']}x{t['height']}, steps={steps}, cfg=0.0, seed={seed})",
+            )
+            gen = torch.Generator(device="cpu").manual_seed(seed)
+            img = pipe(
+                prompt=t["prompt"],
+                width=t["width"],
+                height=t["height"],
+                num_inference_steps=steps,
+                guidance_scale=cfg_val,
+                generator=gen,
+            ).images[0]
+        else:
+            reporter.update(
+                "generating",
+                f"Generating image {idx}/{total} ({t['width']}x{t['height']}, steps={t['steps']}, seed={seed})",
+            )
+            gen = torch.Generator(device=dev).manual_seed(seed)
+            img = pipe(
+                prompt=t["prompt"],
+                negative_prompt=t["negative_prompt"],
+                width=t["width"],
+                height=t["height"],
+                num_inference_steps=t["steps"],
+                guidance_scale=t["guidance_scale"],
+                generator=gen,
+            ).images[0]
 
         fname = os.path.basename(t["filename"])
         out_path = os.path.join(out_dir, fname)
-        low = fname.lower()
-        if low.endswith(".jpg") or low.endswith(".jpeg"):
-            img.convert("RGB").save(out_path, format="JPEG", quality=94)
+        ov = t.get("overlay")
+        if ov:
+            if ov.get("save_raw", True):
+                raw_name = f"{os.path.splitext(fname)[0]}_raw.jpg"
+                raw_path = os.path.join(out_dir, raw_name)
+                _scrub_save_pil(img, raw_path)
+                run_cmd(["rclone", "copyto", raw_path, f"{target_remote}/raw/{raw_name}"], check=True)
+                log(f"-> Uploaded raw plate {target_remote}/raw/{raw_name}")
+            reporter.update("compositing", f"Stamping Authen Dom typography on {fname} ({idx}/{total})")
+            font_dir = _ensure_authen_fonts(work_root)
+            final_img = _apply_authen_overlay(img, ov, t.get("aspect", "4:5"), font_dir)
+            _scrub_save_pil(final_img, out_path)
         else:
-            img.save(out_path, format="PNG")
+            _scrub_save_pil(img, out_path)
         if not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
             raise RuntimeError(f"Generated image is empty: {out_path}")
 
