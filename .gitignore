@@ -2,3 +2,8 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
+*token*.json
+.env
+*.mht
+*.mhtml
+*.bak_*

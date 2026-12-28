@@ -696,17 +696,25 @@ cmd_run_job() {
         exit 1
       fi
       if [ -f "$job_json_arg" ]; then
-        local movie_meta movie_drive_root has_ltx
+        local movie_meta movie_drive_root has_ltx has_s2v
         movie_meta=$(python3 -c 'import json,sys
 d = json.load(open(sys.argv[1]))
 slug = d.get("slug") or "movie"
 root = (d.get("drive_root") or f"gdrive:Studio/movies/{slug}").rstrip("/")
-has_ltx = "1" if any(s.get("approved", True) and s.get("render_tier") == "ltx25_av" for s in d.get("shots", [])) else "0"
-print(f"{slug}|{root}|{has_ltx}")' "$job_json_arg")
-        IFS='|' read -r prefix movie_drive_root has_ltx <<< "$movie_meta"
+shots = [s for s in d.get("shots", []) if s.get("approved", True)]
+has_ltx = "1" if any(s.get("render_tier") == "ltx25_av" for s in shots) else "0"
+has_s2v = "1" if any(s.get("render_tier") == "wan22_s2v" for s in shots) else "0"
+print(f"{slug}|{root}|{has_ltx}|{has_s2v}")' "$job_json_arg")
+        IFS='|' read -r prefix movie_drive_root has_ltx has_s2v <<< "$movie_meta"
         job_json_remote="${movie_drive_root}/movie_job.json"
         if [ -z "${RUNPOD_DISK_GB:-}" ]; then
-          [ "$has_ltx" = "1" ] && DEFAULT_DISK_GB=120 || DEFAULT_DISK_GB=80
+          if [ "$has_s2v" = "1" ]; then
+            DEFAULT_DISK_GB=140
+          elif [ "$has_ltx" = "1" ]; then
+            DEFAULT_DISK_GB=120
+          else
+            DEFAULT_DISK_GB=80
+          fi
         fi
       else
         job_json_remote="$job_json_arg"
@@ -800,6 +808,10 @@ PY_GPU_CHK
     local kf_local="$TMP_DIR/movie_work/${prefix}/03_keyframes"
     if [ -d "$kf_local" ]; then
       rclone copy "$kf_local/" "${job_json_remote%/movie_job.json}/03_keyframes/" -P
+    fi
+    local sox_local="$TMP_DIR/movie_work/${prefix}/02_audio_sox"
+    if [ -d "$sox_local" ]; then
+      rclone copy "$sox_local/" "${job_json_remote%/movie_job.json}/02_audio_sox/" -P
     fi
   fi
 

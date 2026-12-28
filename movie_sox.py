@@ -458,10 +458,96 @@ def mode_master(job: dict[str, Any], job_path: Path, work_dir: Path, args: argpa
     print(f"\n=== CINEMA MASTER READY: {final_local} ({audio_cfg['final_master_sec']:.2f}s) ===")
 
 
+
+def _synth_edge_tts(text: str, voice: str, rate: str, pitch: str, out_mp3: Path) -> None:
+    import asyncio
+    import time
+    import edge_tts
+
+    async def _run() -> None:
+        comm = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
+        await comm.save(str(out_mp3))
+
+    last_err: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            asyncio.run(_run())
+            if out_mp3.exists() and out_mp3.stat().st_size > 128:
+                return
+            raise RuntimeError("edge-tts returned an empty audio file")
+        except Exception as exc:
+            last_err = exc
+            if attempt < 3:
+                print(f"[RETRY] edge-tts attempt {attempt} failed ({exc}); retrying in 2s...")
+                time.sleep(2)
+    raise RuntimeError(f"edge-tts failed after 3 attempts: {last_err}")
+
+
+def mode_tts(job: dict[str, Any], job_path: Path, work_dir: Path, args: argparse.Namespace) -> None:
+    """Generate per-shot raw East African/African neural voiceovers via edge-tts."""
+    slug = job["slug"]
+    drive_root = job.get("drive_root", f"gdrive:Studio/movies/{slug}").rstrip("/")
+    audio_cfg = job.get("audio_master", {})
+    sr = int(audio_cfg.get("sample_rate", 48000))
+    default_voice = job.get("voice") or "en-KE-ChilembaNeural"
+    default_rate = job.get("tts_rate") or "-4%"
+    default_pitch = job.get("tts_pitch") or "+0Hz"
+
+    scratch_dir = work_dir / "_scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    generated = 0
+
+    for shot in job.get("shots", []):
+        if shot.get("audio_source") != "tts_voiceover":
+            continue
+        text = (shot.get("dialogue_text") or "").strip()
+        if not text:
+            continue
+
+        sid = shot["shot_id"]
+        raw_rel = shot.get("audio_raw") or f"01_audio_raw/{sid}.wav"
+        shot["audio_raw"] = raw_rel
+        raw_local = work_dir / raw_rel
+        raw_local.parent.mkdir(parents=True, exist_ok=True)
+
+        if raw_local.exists() and not args.force:
+            print(f"[SKIP] {sid} raw TTS already exists -> {raw_rel}")
+            continue
+
+        voice = shot.get("voice") or default_voice
+        rate = shot.get("tts_rate") or default_rate
+        pitch = shot.get("tts_pitch") or default_pitch
+        tmp_mp3 = scratch_dir / f"{sid}_tts.mp3"
+
+        print(f"[TTS ] {sid} ({voice}, rate={rate}) -> {raw_rel}")
+        _synth_edge_tts(text, voice, rate, pitch, tmp_mp3)
+
+        run_cmd([
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(tmp_mp3),
+            "-vn", "-acodec", "pcm_s16le", "-ar", str(sr), "-ac", "1",
+            str(raw_local),
+        ])
+        if tmp_mp3.exists():
+            tmp_mp3.unlink()
+
+        shot["voice_used"] = voice
+        if shot.get("status", "pending") == "pending":
+            shot["status"] = "tts_ready"
+        atomic_write_json(job_path, job)
+        generated += 1
+
+    if generated > 0 and not args.no_upload:
+        rclone_copy(str(work_dir / "01_audio_raw"), f"{drive_root}/01_audio_raw", dry_run=args.dry_run)
+        rclone_copyto(str(job_path), f"{drive_root}/movie_job.json", dry_run=args.dry_run)
+
+    print(f"\n=== TTS GENERATION COMPLETE ({generated} shot(s) synthesized) ===")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Cinema SoX Audio Sync, LTX Rescue & Master Engine")
     parser.add_argument("job_json", help="Path to movie_job.json (e.g. ~/studio/tmp/movie_job.json)")
-    parser.add_argument("--mode", choices=["pre", "post", "master"], default="pre")
+    parser.add_argument("--mode", choices=["tts", "pre", "post", "master", "prep"], default="pre")
     parser.add_argument("--force", action="store_true", help="Re-process shots even if outputs exist")
     parser.add_argument("--pull-raw", action="store_true", help="Pull missing audio files from gdrive:Studio/movies/<slug>/")
     parser.add_argument("--no-trim", action="store_true", help="Disable leading/trailing silence trim on dialogue")
@@ -486,10 +572,16 @@ def main() -> int:
     work_dir = WORK_ROOT / job["slug"]
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    if args.mode == "pre":
+    if args.mode == "tts":
+        mode_tts(job, job_path, work_dir, args)
+    elif args.mode == "pre":
         mode_pre(job, job_path, work_dir, args)
     elif args.mode == "post":
         mode_post(job, job_path, work_dir, args)
+    elif args.mode == "prep":
+        mode_tts(job, job_path, work_dir, args)
+        mode_pre(job, job_path, work_dir, args)
+        mode_master(job, job_path, work_dir, args)
     else:
         mode_master(job, job_path, work_dir, args)
     return 0
