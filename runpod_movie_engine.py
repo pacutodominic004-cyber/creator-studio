@@ -188,22 +188,68 @@ def _frames_to_uint8(frames):
     return arr_list
 
 
-def _save_hq_mp4(arr_list, out_mp4: Path, native_fps: int, output_fps: int) -> None:
-    """Pipe raw RGB frames to FFmpeg at CRF 14 (High profile) with true optical-flow 30+ fps."""
+def _sanity_check_frame0(sid: str, kf_img, frame0_u8) -> None:
+    """Gate 1 (Post-GPU): Abort immediately if Wan 2.2 / VAE inverts or wraps colors."""
+    import numpy as np
+
+    g = frame0_u8.astype(np.float32)
+    gr, gg, gb = float(g[:, :, 0].mean()), float(g[:, :, 1].mean()), float(g[:, :, 2].mean())
+    g_mean = (gr + gg + gb) / 3.0
+    g_yel = float(((g[:, :, 0] > 215) & (g[:, :, 1] > 195) & (g[:, :, 2] < 65)).mean() * 100.0)
+
+    if kf_img is None:
+        log(f"[SANITY GPU] {sid} | T2V GenF0=({gr:.1f},{gg:.1f},{gb:.1f}) | YelWrap={g_yel:.2f}%")
+        return
+
+    k = np.asarray(kf_img.convert("RGB"), dtype=np.float32)
+    kr, kg, kb = float(k[:, :, 0].mean()), float(k[:, :, 1].mean()), float(k[:, :, 2].mean())
+    k_mean = (kr + kg + kb) / 3.0
+    k_yel = float(((k[:, :, 0] > 215) & (k[:, :, 1] > 195) & (k[:, :, 2] < 65)).mean() * 100.0)
+    log(
+        f"[SANITY GPU] {sid} | KF=({kr:.1f},{kg:.1f},{kb:.1f}) | "
+        f"GenF0=({gr:.1f},{gg:.1f},{gb:.1f}) | YelWrap={g_yel:.2f}%"
+    )
+    if (k_mean < 110.0 and g_mean > 145.0 and abs((k_mean + g_mean) - 255.0) < 35.0):
+        raise RuntimeError(f"[SANITY ABORT] {sid} color inversion detected! KF={k_mean:.1f}, GenF0={g_mean:.1f}")
+    if abs(g_mean - k_mean) > 75.0:
+        raise RuntimeError(f"[SANITY ABORT] {sid} extreme brightness drift! KF={k_mean:.1f}, GenF0={g_mean:.1f}")
+    if g_yel > 6.0 and k_yel < 1.5:
+        raise RuntimeError(f"[SANITY ABORT] {sid} yellow wraparound artifact detected ({g_yel:.1f}%)!")
+
+
+def _verify_encoded_mp4(sid: str, out_mp4: Path, frame0_u8) -> None:
+    """Gate 2 (Post-FFmpeg): Verify encoded MP4 Frame 0 matches raw RGB before Drive upload."""
+    import numpy as np
+    import subprocess as _sp
+
+    h, w = frame0_u8.shape[:2]
+    res = _sp.run(
+        [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-i", str(out_mp4), "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    dec = np.frombuffer(res.stdout, dtype=np.uint8)
+    if dec.size != h * w * 3:
+        raise RuntimeError(f"[SANITY ABORT] {sid} encoded MP4 frame size mismatch ({dec.size} != {h*w*3})")
+    dec_m = float(dec.astype(np.float32).mean())
+    raw_m = float(frame0_u8.astype(np.float32).mean())
+    log(f"[SANITY MP4] {sid} | RawMean={raw_m:.1f} | MP4Mean={dec_m:.1f}")
+    if abs(dec_m - raw_m) > 20.0:
+        raise RuntimeError(f"[SANITY ABORT] {sid} FFmpeg altered color/luma ({raw_m:.1f} -> {dec_m:.1f})!")
+
+
+def _save_hq_mp4(arr_list, out_mp4: Path, native_fps: int, output_fps: int = 0) -> None:
+    """Pipe raw RGB frames to FFmpeg at native fps, CRF 14 (High profile), NO minterpolate."""
     import subprocess as _sp
 
     h, w = arr_list[0].shape[:2]
-    vf = []
-    if output_fps and output_fps > native_fps:
-        vf.append(f"minterpolate=fps={output_fps}:mi_mode=mci:mc_mode=obmc:me_mode=bilat:vsbmc=1")
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-threads", "4",
         "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
         "-s", f"{w}x{h}", "-r", str(native_fps), "-i", "-",
-    ]
-    if vf:
-        cmd += ["-vf", ",".join(vf)]
-    cmd += [
         "-c:v", "libx264", "-preset", "fast", "-crf", "14",
         "-profile:v", "high", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         str(out_mp4),
@@ -277,20 +323,14 @@ def render_wan22_shots(
     output_fps = int(job.get("output_fps", 30))
     if importlib.util.find_spec("hf_transfer") is not None:
         os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
-    try:
-        import torch as _t
-        _t.backends.cuda.matmul.allow_tf32 = True
-        _t.backends.cudnn.allow_tf32 = True
-        _t.backends.cudnn.benchmark = True
-    except Exception:
-        pass
+    # Keep exact float32 VAE math (no cudnn TF32/benchmark overrides)
     bg_pool = ThreadPoolExecutor(max_workers=2)
     bg_futures = []
     uploaded: list[str] = []
     vram_gb = get_vram_gb()
 
     def _configure_pipe(pipe):
-        if hasattr(pipe, "vae"):
+        if vram_gb < 40 and hasattr(pipe, "vae"):
             if hasattr(pipe.vae, "enable_tiling"):
                 pipe.vae.enable_tiling()
             if hasattr(pipe.vae, "enable_slicing"):
@@ -299,12 +339,6 @@ def render_wan22_shots(
             pipe.enable_model_cpu_offload()
         else:
             pipe.to("cuda")
-            if hasattr(pipe, "transformer") and hasattr(pipe.transformer, "compile_repeated_blocks"):
-                try:
-                    log("Enabling lossless regional torch.compile on Wan transformer blocks...")
-                    pipe.transformer.compile_repeated_blocks(fullgraph=True)
-                except Exception as exc:
-                    log(f"Regional compile skipped ({exc}); using standard bf16 kernels.")
         return pipe
 
     for mode_label, items, pipe_cls in (
@@ -356,6 +390,8 @@ def render_wan22_shots(
             del out
             clear_vram()
 
+            _sanity_check_frame0(sid, kf_img, frames_u8[0])
+
             while len(bg_futures) >= 2:
                 uploaded.append(bg_futures.pop(0).result())
 
@@ -363,21 +399,28 @@ def render_wan22_shots(
             remote_dst = f"{drive_root}/04_clips_raw/{sid}.mp4"
 
             def _encode_and_upload(_arr_list, _out_mp4, _remote_dst, _sid):
+                f0 = _arr_list[0].copy()
                 try:
-                    _save_hq_mp4(_arr_list, _out_mp4, native_fps=fps, output_fps=output_fps)
+                    _save_hq_mp4(_arr_list, _out_mp4, native_fps=fps)
                 except Exception as exc:
                     log(f"[{_sid}] HQ encoder fallback ({exc}); using export_to_video")
                     export_to_video(_arr_list, str(_out_mp4), fps=fps)
                 finally:
                     del _arr_list
+                _verify_encoded_mp4(_sid, _out_mp4, f0)
+                del f0
                 rclone_copyto(str(_out_mp4), _remote_dst)
                 sz_mb = _out_mp4.stat().st_size / 1048576.0 if _out_mp4.exists() else 0.0
                 _out_mp4.unlink(missing_ok=True)
-                log(f"[UPLOADED] {_remote_dst} ({sz_mb:.2f} MB @ {output_fps}fps CRF14)")
+                log(f"[UPLOADED] {_remote_dst} ({sz_mb:.2f} MB @ {fps}fps CRF14 verified)")
                 return f"04_clips_raw/{_sid}.mp4"
 
-            log(f"[{sid}] GPU done -> queued CRF 14 / {output_fps}fps encode & Drive upload")
-            bg_futures.append(bg_pool.submit(_encode_and_upload, frames_u8, out_mp4, remote_dst, sid))
+            if idx == 1:
+                # Verify Shot 1 end-to-end synchronously before committing GPU time to Shots 2..N
+                uploaded.append(_encode_and_upload(frames_u8, out_mp4, remote_dst, sid))
+            else:
+                log(f"[{sid}] GPU done -> queued verified CRF 14 encode & Drive upload")
+                bg_futures.append(bg_pool.submit(_encode_and_upload, frames_u8, out_mp4, remote_dst, sid))
 
         del pipe, vae
         clear_vram()
