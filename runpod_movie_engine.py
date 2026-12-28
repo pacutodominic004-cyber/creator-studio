@@ -10,6 +10,7 @@ Called by scripts/runpod_worker.py when --mode movie is active.
 """
 
 from __future__ import annotations
+import os as _os_tok; _os_tok.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 import gc
 import json
@@ -217,6 +218,22 @@ def _sanity_check_frame0(sid: str, kf_img, frame0_u8) -> None:
         raise RuntimeError(f"[SANITY ABORT] {sid} yellow wraparound artifact detected ({g_yel:.1f}%)!")
 
 
+def _get_ffmpeg_exe() -> str:
+    """Locate a working ffmpeg binary (system PATH first, then imageio_ffmpeg's bundled binary)."""
+    import shutil as _sh
+    exe = _sh.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return exe
+    except Exception:
+        pass
+    raise FileNotFoundError("No ffmpeg binary found on PATH or via imageio_ffmpeg")
+
+
 def _verify_encoded_mp4(sid: str, out_mp4: Path, frame0_u8) -> None:
     """Gate 2 (Post-FFmpeg): Verify encoded MP4 Frame 0 matches raw RGB before Drive upload."""
     import numpy as np
@@ -225,7 +242,7 @@ def _verify_encoded_mp4(sid: str, out_mp4: Path, frame0_u8) -> None:
     h, w = frame0_u8.shape[:2]
     res = _sp.run(
         [
-            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            _get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error",
             "-i", str(out_mp4), "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
         ],
         capture_output=True,
@@ -247,7 +264,7 @@ def _save_hq_mp4(arr_list, out_mp4: Path, native_fps: int, output_fps: int = 0) 
 
     h, w = arr_list[0].shape[:2]
     cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-threads", "4",
+        _get_ffmpeg_exe(), "-hide_banner", "-loglevel", "warning", "-y", "-threads", "4",
         "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
         "-s", f"{w}x{h}", "-r", str(native_fps), "-i", "-",
         "-c:v", "libx264", "-preset", "fast", "-crf", "14",
@@ -404,7 +421,7 @@ def render_wan22_shots(
                     _save_hq_mp4(_arr_list, _out_mp4, native_fps=fps)
                 except Exception as exc:
                     log(f"[{_sid}] HQ encoder fallback ({exc}); using export_to_video")
-                    export_to_video(_arr_list, str(_out_mp4), fps=fps)
+                    from PIL import Image as _PILImg; export_to_video([_PILImg.fromarray(a) for a in _arr_list], str(_out_mp4), fps=fps)
                 finally:
                     del _arr_list
                 _verify_encoded_mp4(_sid, _out_mp4, f0)
