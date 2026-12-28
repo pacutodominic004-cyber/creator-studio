@@ -18,7 +18,14 @@ Authen Dom Multi-Platform Studio Hub (Bluesky + Telegram + Facebook Page)
      --url "https://youtu.be/6XuCxmZEFJQ" \
      --platforms bsky,tg
 """
-import argparse, datetime, json, os, re, subprocess, time, urllib.parse, requests
+import argparse, datetime, json, os, re, subprocess, sys, time, urllib.parse
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from net_session import make_studio_session, request_with_retry
 
 CONF_P = os.path.expanduser("~/.config/studio/social_tokens.json")
 
@@ -44,11 +51,14 @@ def probe_video_dims(path):
     except Exception:
         return 1080, 1920
 
-def bsky_login(bs):
-    r = requests.post(
+def bsky_login(bs, session=None):
+    sess = session or make_studio_session()
+    r = request_with_retry(
+        sess,
+        "POST",
         "https://bsky.social/xrpc/com.atproto.server.createSession",
         json={"identifier": bs["handle"], "password": bs["app_password"]},
-        timeout=25
+        timeout=25,
     )
     r.raise_for_status()
     sdata = r.json()
@@ -59,8 +69,9 @@ def bsky_login(bs):
             break
     return sdata, pds_url
 
-def setup_wizard():
+def setup_wizard(session=None):
     cfg = load_conf()
+    sess = session or make_studio_session()
     print("=== AUTHEN DOM SOCIAL HUB SETUP (Press Enter to keep/skip any platform) ===\n")
 
     tg_tok = input("1) Telegram Bot Token (from @BotFather): ").strip()
@@ -77,19 +88,31 @@ def setup_wizard():
     if fb_app_id:
         fb_secret = input("   Meta App Secret: ").strip()
         short_tok = input("   Short-lived User Token (from Graph API Explorer): ").strip()
-        r1 = requests.get("https://graph.facebook.com/v27.0/oauth/access_token", params={
-            "grant_type": "fb_exchange_token",
-            "client_id": fb_app_id,
-            "client_secret": fb_secret,
-            "fb_exchange_token": short_tok,
-        }, timeout=30)
+        r1 = request_with_retry(
+            sess,
+            "GET",
+            "https://graph.facebook.com/v27.0/oauth/access_token",
+            params={
+                "grant_type": "fb_exchange_token",
+                "client_id": fb_app_id,
+                "client_secret": fb_secret,
+                "fb_exchange_token": short_tok,
+            },
+            timeout=30,
+        )
         r1.raise_for_status()
         long_user_tok = r1.json()["access_token"]
 
-        r2 = requests.get("https://graph.facebook.com/v27.0/me/accounts", params={
-            "fields": "id,name,access_token,tasks",
-            "access_token": long_user_tok,
-        }, timeout=30)
+        r2 = request_with_retry(
+            sess,
+            "GET",
+            "https://graph.facebook.com/v27.0/me/accounts",
+            params={
+                "fields": "id,name,access_token,tasks",
+                "access_token": long_user_tok,
+            },
+            timeout=30,
+        )
         r2.raise_for_status()
         pages = r2.json().get("data", [])
         if not pages:
@@ -109,52 +132,68 @@ def setup_wizard():
     save_conf(cfg)
     print(f"\nSaved securely -> {CONF_P} (chmod 600)")
 
-def resend_bsky_email(cfg):
+def resend_bsky_email(cfg, session=None):
     bs = cfg.get("bluesky")
     if not bs:
         raise SystemExit("Bluesky not configured yet.")
-    sdata, pds_url = bsky_login(bs)
+    sess = session or make_studio_session()
+    sdata, pds_url = bsky_login(bs, session=sess)
     if sdata.get("emailConfirmed"):
         print(f"Email is ALREADY verified for @{sdata['handle']}!")
         return
-    r = requests.post(
+    r = request_with_retry(
+        sess,
+        "POST",
         f"{pds_url}/xrpc/com.atproto.server.requestEmailConfirmation",
         headers={"Authorization": f"Bearer {sdata['accessJwt']}"},
-        timeout=25
+        timeout=25,
     )
     if r.status_code == 200:
         print(f"Sent fresh Bluesky verification email for @{sdata['handle']}! Check inbox/spam and tap the link.")
     else:
         print(f"Resend response (HTTP {r.status_code}): {r.text[:200]}")
 
-def test_connections(cfg):
+def test_connections(cfg, session=None):
+    sess = session or make_studio_session()
     print("=== TESTING SAVED SOCIAL CONNECTIONS ===")
     if "telegram" in cfg:
         tg = cfg["telegram"]
-        r = requests.get(f"https://api.telegram.org/bot{tg['bot_token']}/getMe", timeout=20).json()
-        ok = r.get("ok")
-        print(f"  [TELEGRAM] {'OK' if ok else 'FAIL'} -> Bot: @{r.get('result',{}).get('username','?')} | Channel: {tg['chat_id']}")
+        try:
+            r = request_with_retry(
+                sess,
+                "GET",
+                f"https://api.telegram.org/bot{tg['bot_token']}/getMe",
+                timeout=20,
+            ).json()
+            ok = r.get("ok")
+            print(f"  [TELEGRAM] {'OK' if ok else 'FAIL'} -> Bot: @{r.get('result',{}).get('username','?')} | Channel: {tg['chat_id']}")
+        except Exception as e:
+            print(f"  [TELEGRAM] FAIL -> {e}")
     else:
         print("  [TELEGRAM] Not configured yet")
 
     if "bluesky" in cfg:
         bs = cfg["bluesky"]
         try:
-            sdata, pds_url = bsky_login(bs)
+            sdata, pds_url = bsky_login(bs, session=sess)
             ev = sdata.get("emailConfirmed", False)
             print(f"  [BLUESKY ] OK -> @{sdata['handle']} ({sdata['did']}) | PDS: {urllib.parse.urlparse(pds_url).netloc} | Email Verified: {ev}")
             # Mint 60s service token for video.bsky.app and check upload limits directly
-            sa_r = requests.get(
+            sa_r = request_with_retry(
+                sess,
+                "GET",
                 f"{pds_url}/xrpc/com.atproto.server.getServiceAuth",
                 params={"aud": "did:web:video.bsky.app", "lxm": "app.bsky.video.getUploadLimits"},
                 headers={"Authorization": f"Bearer {sdata['accessJwt']}"},
-                timeout=20
+                timeout=20,
             )
             sa_r.raise_for_status()
-            lim_r = requests.get(
+            lim_r = request_with_retry(
+                sess,
+                "GET",
                 "https://video.bsky.app/xrpc/app.bsky.video.getUploadLimits",
                 headers={"Authorization": f"Bearer {sa_r.json()['token']}"},
-                timeout=20
+                timeout=20,
             )
             if lim_r.status_code == 200:
                 lim = lim_r.json()
@@ -171,17 +210,26 @@ def test_connections(cfg):
 
     if "facebook" in cfg:
         fb = cfg["facebook"]
-        r = requests.get(f"https://graph.facebook.com/v27.0/{fb['page_id']}",
-                         params={"fields": "id,name", "access_token": fb["page_access_token"]}, timeout=20)
-        print(f"  [FACEBOOK] {'OK' if r.status_code == 200 else 'FAIL'} -> {r.text[:120]}")
+        try:
+            r = request_with_retry(
+                sess,
+                "GET",
+                f"https://graph.facebook.com/v27.0/{fb['page_id']}",
+                params={"fields": "id,name", "access_token": fb["page_access_token"]},
+                timeout=20,
+            )
+            print(f"  [FACEBOOK] {'OK' if r.status_code == 200 else 'FAIL'} -> {r.text[:120]}")
+        except Exception as e:
+            print(f"  [FACEBOOK] FAIL -> {e}")
     else:
         print("  [FACEBOOK] Not configured yet")
 
-def post_telegram(cfg, video_path, caption, yt_url):
+def post_telegram(cfg, video_path, caption, yt_url, session=None):
     tg = cfg.get("telegram")
     if not tg:
         print("[TELEGRAM] Skipped (not configured).")
         return
+    sess = session or make_studio_session()
     sz_mb = os.path.getsize(video_path) / 1048576.0
     if sz_mb > 49.0:
         raise RuntimeError(f"Telegram Bot API max upload is 50 MB (file is {sz_mb:.1f} MB).")
@@ -200,10 +248,11 @@ def post_telegram(cfg, video_path, caption, yt_url):
         })
     print(f"[TELEGRAM] Uploading {sz_mb:.1f} MB to {tg['chat_id']}...", flush=True)
     with open(video_path, "rb") as f:
-        r = requests.post(
+        r = sess.post(
             f"https://api.telegram.org/bot{tg['bot_token']}/sendVideo",
-            data=data, files={"video": (os.path.basename(video_path), f, "video/mp4")},
-            timeout=180
+            data=data,
+            files={"video": (os.path.basename(video_path), f, "video/mp4")},
+            timeout=180,
         )
     res = r.json()
     if not res.get("ok"):
@@ -228,16 +277,17 @@ def build_bsky_facets(text):
         })
     return facets
 
-def post_bluesky(cfg, video_path, caption, yt_url):
+def post_bluesky(cfg, video_path, caption, yt_url, session=None):
     bs = cfg.get("bluesky")
     if not bs:
         print("[BLUESKY ] Skipped (not configured).")
         return
+    sess = session or make_studio_session()
     sz_mb = os.path.getsize(video_path) / 1048576.0
     if sz_mb > 295.0:
         raise RuntimeError(f"Bluesky max video size is 300 MB (file is {sz_mb:.1f} MB).")
 
-    sdata, pds_url = bsky_login(bs)
+    sdata, pds_url = bsky_login(bs, session=sess)
     if not sdata.get("emailConfirmed"):
         raise RuntimeError("Bluesky email is not verified yet — confirm your email first, then re-run!")
     did = sdata["did"]
@@ -245,17 +295,24 @@ def post_bluesky(cfg, video_path, caption, yt_url):
     pds_host = urllib.parse.urlparse(pds_url).netloc
 
     # Mint PDS-scoped service token for uploadVideo -> PDS uploadBlob
-    auth_r = requests.get(f"{pds_url}/xrpc/com.atproto.server.getServiceAuth", params={
-        "aud": f"did:web:{pds_host}",
-        "lxm": "com.atproto.repo.uploadBlob",
-        "exp": str(int(time.time()) + 1800),
-    }, headers={"Authorization": f"Bearer {access_jwt}"}, timeout=30)
+    auth_r = request_with_retry(
+        sess,
+        "GET",
+        f"{pds_url}/xrpc/com.atproto.server.getServiceAuth",
+        params={
+            "aud": f"did:web:{pds_host}",
+            "lxm": "com.atproto.repo.uploadBlob",
+            "exp": str(int(time.time()) + 1800),
+        },
+        headers={"Authorization": f"Bearer {access_jwt}"},
+        timeout=30,
+    )
     auth_r.raise_for_status()
     svc_tok = auth_r.json()["token"]
 
     print(f"[BLUESKY ] Streaming {sz_mb:.1f} MB to video.bsky.app...", flush=True)
     with open(video_path, "rb") as f:
-        up_r = requests.post(
+        up_r = sess.post(
             "https://video.bsky.app/xrpc/app.bsky.video.uploadVideo",
             params={"did": did, "name": os.path.basename(video_path)},
             headers={
@@ -263,7 +320,8 @@ def post_bluesky(cfg, video_path, caption, yt_url):
                 "Content-Type": "video/mp4",
                 "Content-Length": str(os.path.getsize(video_path)),
             },
-            data=f, timeout=300
+            data=f,
+            timeout=300,
         )
     job = up_r.json()
     blob = job.get("blob") or (job.get("jobStatus") or {}).get("blob")
@@ -276,10 +334,12 @@ def post_bluesky(cfg, video_path, caption, yt_url):
         if blob:
             break
         time.sleep(3)
-        st_r = requests.get(
+        st_r = request_with_retry(
+            sess,
+            "GET",
             "https://video.bsky.app/xrpc/app.bsky.video.getJobStatus",
             params={"jobId": job_id},
-            timeout=30
+            timeout=30,
         ).json()
         js = st_r.get("jobStatus", {})
         blob = js.get("blob")
@@ -306,21 +366,22 @@ def post_bluesky(cfg, video_path, caption, yt_url):
             "alt": caption[:1000],
         },
     }
-    post_r = requests.post(
+    post_r = sess.post(
         f"{pds_url}/xrpc/com.atproto.repo.createRecord",
         headers={"Authorization": f"Bearer {access_jwt}", "Content-Type": "application/json"},
         json={"repo": did, "collection": "app.bsky.feed.post", "record": record},
-        timeout=30
+        timeout=30,
     )
     post_r.raise_for_status()
     rkey = post_r.json().get("uri", "").split("/")[-1]
     print(f"[BLUESKY ] LIVE -> https://bsky.app/profile/{bs['handle']}/post/{rkey}", flush=True)
 
-def post_facebook(cfg, video_path, caption, yt_url, sched_iso=None):
+def post_facebook(cfg, video_path, caption, yt_url, sched_iso=None, session=None):
     fb = cfg.get("facebook")
     if not fb:
         print("[FACEBOOK] Skipped (not configured).")
         return
+    sess = session or make_studio_session()
     data = {"access_token": fb["page_access_token"], "description": caption}
     if sched_iso:
         dt = datetime.datetime.fromisoformat(sched_iso.replace("Z", "+00:00"))
@@ -331,10 +392,11 @@ def post_facebook(cfg, video_path, caption, yt_url, sched_iso=None):
         print(f"[FACEBOOK] Publishing video to {fb['page_name']}...", flush=True)
 
     with open(video_path, "rb") as f:
-        r = requests.post(
+        r = sess.post(
             f"https://graph-video.facebook.com/v27.0/{fb['page_id']}/videos",
-            data=data, files={"source": (os.path.basename(video_path), f, "video/mp4")},
-            timeout=300
+            data=data,
+            files={"source": (os.path.basename(video_path), f, "video/mp4")},
+            timeout=300,
         )
     if r.status_code not in (200, 201):
         raise RuntimeError(f"Facebook video upload failed ({r.status_code}): {r.text[:220]}")
@@ -342,10 +404,10 @@ def post_facebook(cfg, video_path, caption, yt_url, sched_iso=None):
     print(f"[FACEBOOK] SUCCESS -> Video ID: {vid_id}", flush=True)
 
     if yt_url and not sched_iso:
-        cr = requests.post(
+        cr = sess.post(
             f"https://graph.facebook.com/v27.0/{vid_id}/comments",
             data={"access_token": fb["page_access_token"], "message": f"Watch the full 4K lyric cinema album on YouTube: {yt_url}"},
-            timeout=30
+            timeout=30,
         )
         if cr.status_code in (200, 201):
             print("[FACEBOOK] Auto-comment with YouTube link posted!", flush=True)
@@ -362,26 +424,28 @@ def main():
     ap.add_argument("--fb-schedule", help="UTC ISO timestamp for Facebook native scheduling, e.g. 2026-12-21T14:30:00Z")
     args = ap.parse_args()
 
+    session = make_studio_session()
+
     if args.setup:
-        setup_wizard()
+        setup_wizard(session=session)
         return
     cfg = load_conf()
     if args.resend_bsky_email:
-        resend_bsky_email(cfg)
+        resend_bsky_email(cfg, session=session)
         return
     if args.test:
-        test_connections(cfg)
+        test_connections(cfg, session=session)
         return
     if not args.video or not os.path.isfile(args.video):
         raise SystemExit("Pass --setup, --test, --resend-bsky-email, or --video /path/to/clip.mp4")
 
     plats = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
     if any(k in plats for k in ("tg", "telegram")):
-        post_telegram(cfg, args.video, args.caption, args.url)
+        post_telegram(cfg, args.video, args.caption, args.url, session=session)
     if any(k in plats for k in ("bsky", "bluesky")):
-        post_bluesky(cfg, args.video, args.caption, args.url)
+        post_bluesky(cfg, args.video, args.caption, args.url, session=session)
     if any(k in plats for k in ("fb", "facebook")):
-        post_facebook(cfg, args.video, args.caption, args.url, args.fb_schedule)
+        post_facebook(cfg, args.video, args.caption, args.url, args.fb_schedule, session=session)
 
 if __name__ == "__main__":
     main()

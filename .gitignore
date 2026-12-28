@@ -3,7 +3,9 @@ __pycache__/
 *.pyo
 *.pyd
 *token*.json
+release_state.json
+*_state.json
 .env
 *.mht
 *.mhtml
-*.bak_*
+*.bak*

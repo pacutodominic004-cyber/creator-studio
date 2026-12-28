@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 """Instagram Graph API v27.0 resumable Reels helper for multi-target posting."""
 import json
-import os
-import socket
 import sys
 import time
 from pathlib import Path
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from net_session import (
+    LOCAL_PROXY_HOST,
+    LOCAL_PROXY_PORT,
+    LOCAL_PROXY_URL,
+    make_studio_session,
+    request_with_retry,
+)
 
 CONFIG_DIR = Path.home() / ".config" / "studio"
 SOCIAL_TOKENS_FILE = CONFIG_DIR / "social_tokens.json"
@@ -23,37 +30,16 @@ TARGET_SOCIAL_IG_KEYS = {
     "pacuto": ("instagram_pacuto", "ig_pacuto", "pacuto_instagram", "pacuto_ig"),
 }
 
-LOCAL_PROXY_HOST = "127.0.0.1"
-LOCAL_PROXY_PORT = 2080
-LOCAL_PROXY_URL = f"http://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}"
 
-
-def make_meta_session():
-    """Return a requests.Session configured with retries and local SingBox proxy auto-detection."""
-    session = requests.Session()
-    retry = Retry(
-        total=3,
-        connect=3,
-        read=3,
-        backoff_factor=1.5,
-        status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=["GET", "HEAD", "OPTIONS"],
+def make_meta_session(use_proxy=True, retries=4, backoff=1.5, retry_post=False, quiet=False):
+    """Thin wrapper around net_session.make_studio_session for backward compatibility."""
+    return make_studio_session(
+        use_proxy=use_proxy,
+        retries=retries,
+        backoff=backoff,
+        retry_post=retry_post,
+        quiet=quiet,
     )
-    adapter = HTTPAdapter(max_retries=retry)
-    session.mount("https://", adapter)
-    session.mount("http://", adapter)
-
-    if not (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")):
-        try:
-            with socket.create_connection((LOCAL_PROXY_HOST, LOCAL_PROXY_PORT), timeout=0.3):
-                pass
-        except OSError:
-            pass
-        else:
-            session.proxies.update({"http": LOCAL_PROXY_URL, "https": LOCAL_PROXY_URL})
-            print(f"[NET] Using local proxy {LOCAL_PROXY_URL}")
-
-    return session
 
 
 def load_ig_creds(target="authen", optional=False):
@@ -114,7 +100,9 @@ def fetch_ig_identity(ig_user_id, token, ver="v27.0", session=None):
     sess = session or make_meta_session()
     base = f"https://graph.facebook.com/{ver}"
     try:
-        r = sess.get(
+        r = request_with_retry(
+            sess,
+            "GET",
             f"{base}/{ig_user_id}",
             params={"fields": "id,username,name", "access_token": token},
             timeout=20,
@@ -189,7 +177,9 @@ def publish_ig_reel(ig_creds, reel_path, caption="", poll_interval=5, max_wait=1
     status_code = "IN_PROGRESS"
     for attempt in range(1, max_polls + 1):
         time.sleep(poll_interval)
-        st = sess.get(
+        st = request_with_retry(
+            sess,
+            "GET",
             f"{base}/{container_id}",
             params={"fields": "status_code,status", "access_token": token},
             timeout=30,
