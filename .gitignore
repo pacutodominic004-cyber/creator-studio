@@ -9,3 +9,5 @@ release_state.json
 *.mht
 *.mhtml
 *.bak*
+
+.pytest_cache/

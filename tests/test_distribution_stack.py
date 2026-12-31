@@ -211,7 +211,6 @@ class TestReleaseQueueAndManager(unittest.TestCase):
             "tiktok_caption",
             "yt_title",
             "yt_description",
-            "x_caption",
             "hashtags",
             "yt_lookup_slug",
         )
