@@ -13,9 +13,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     rclone \
     espeak-ng \
-    fonts-montserrat \
+    fontconfig \
     fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /usr/local/share/fonts/montserrat && \
+    curl -fsSL "https://raw.githubusercontent.com/JulietaUla/Montserrat/master/fonts/ttf/Montserrat-Regular.ttf" -o /usr/local/share/fonts/montserrat/Montserrat-Regular.ttf && \
+    curl -fsSL "https://raw.githubusercontent.com/JulietaUla/Montserrat/master/fonts/ttf/Montserrat-Bold.ttf" -o /usr/local/share/fonts/montserrat/Montserrat-Bold.ttf && \
+    curl -fsSL "https://raw.githubusercontent.com/JulietaUla/Montserrat/master/fonts/ttf/Montserrat-ExtraBold.ttf" -o /usr/local/share/fonts/montserrat/Montserrat-ExtraBold.ttf && \
+    fc-cache -f
 
 RUN python3 -m pip install --no-cache-dir --upgrade pip && \
     python3 -m pip install --no-cache-dir \
