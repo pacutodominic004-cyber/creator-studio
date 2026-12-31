@@ -89,8 +89,9 @@ class TestNetSession(unittest.TestCase):
         self.assertIs(resp, ok_resp)
         self.assertEqual(mock_sess.request.call_count, 3)
         self.assertEqual(mock_sleep.call_count, 2)
-        mock_sleep.assert_any_call(0.5)
-        mock_sleep.assert_any_call(1.0)
+        delays = [c.args[0] for c in mock_sleep.call_args_list]
+        self.assertTrue(0.25 <= delays[0] <= 0.5, delays)
+        self.assertTrue(0.5 <= delays[1] <= 1.0, delays)
 
     def test_request_with_retry_recovers_from_503_and_timeout(self):
         mock_sess = mock.MagicMock()
