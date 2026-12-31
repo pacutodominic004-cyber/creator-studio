@@ -48,7 +48,7 @@ if [ -f "$REPO/radar_channels.txt" ]; then
   if grep -qi '@ShadowMusic' "$REPO/radar_channels.txt"; then
     warn "Dead handle @ShadowMusic still in radar_channels.txt"
   else
-    ok "radar_channels.txt clean ($(grep -cvE '^[[:space:]]*(#|$)' "$REPO/radar_channels.txt") channels)"
+    CNT=$(grep -cvE '^[[:space:]]*(#|$)' "$REPO/radar_channels.txt"); [ "$CNT" -gt 0 ] && ok "radar_channels.txt clean ($CNT channels)" || fail "radar_channels.txt has 0 channels!"
   fi
 fi
 
