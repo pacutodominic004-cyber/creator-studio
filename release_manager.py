@@ -54,28 +54,77 @@ def load_queue(queue_path=DEFAULT_QUEUE_PATH):
     return data
 
 
+def _read_state_file(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        data.setdefault("items", {})
+        return data
+    raise ValueError("State root must be a JSON object")
+
+
 def load_state(state_path=DEFAULT_STATE_PATH):
     path = Path(state_path).expanduser()
-    if not path.is_file():
-        return {"updated_at": None, "items": {}}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            data.setdefault("items", {})
+    bak_path = path.with_name(f"{path.name}.bak")
+    for idx, candidate in enumerate((path, bak_path)):
+        if not candidate.is_file():
+            continue
+        try:
+            data = _read_state_file(candidate)
+            if idx == 1:
+                print(f"[WARN] Recovered state from backup: {bak_path}", file=sys.stderr)
             return data
-    except Exception:
-        pass
+        except Exception as exc:
+            print(f"[WARN] Corrupt state file {candidate}: {exc}", file=sys.stderr)
     return {"updated_at": None, "items": {}}
 
 
 def save_state(state, state_path=DEFAULT_STATE_PATH):
     path = Path(state_path).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
+    bak_path = path.with_name(f"{path.name}.bak")
     state["updated_at"] = now_eat_iso()
+    payload = json.dumps(state, indent=2) + "\n"
     tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, path)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, 0o600)
+        if path.is_file():
+            try:
+                _read_state_file(path)
+                bak_tmp = path.with_name(f".{path.name}.bak.tmp.{os.getpid()}")
+                bak_tmp.write_bytes(path.read_bytes())
+                os.chmod(bak_tmp, 0o600)
+                os.replace(bak_tmp, bak_path)
+            except Exception:
+                pass
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def record_platform_failure(state, item_id, platform, error, status_code=None, state_path=DEFAULT_STATE_PATH):
+    import net_session
+    kind = net_session.classify_http_status(status_code)
+    items = state.setdefault("items", {})
+    plats = items.setdefault(item_id, {"platforms": {}}).setdefault("platforms", {})
+    prev = plats.get(platform) or {}
+    plats[platform] = {
+        "status": "FAILED_PERMANENT" if kind == "permanent" else "FAILED_RETRIABLE",
+        "at": now_eat_iso(),
+        "http_status": status_code,
+        "error": str(error)[:240],
+        "attempts": int(prev.get("attempts", 0)) + 1,
+    }
+    save_state(state, state_path=state_path)
+
 
 
 def record_platform_done(state, item_id, platform, post_id=None, manual=False, state_path=DEFAULT_STATE_PATH):
@@ -97,7 +146,8 @@ def record_platform_done(state, item_id, platform, post_id=None, manual=False, s
 def get_platform_status(state, item_id, platform):
     item_entry = state.get("items", {}).get(item_id, {})
     plat_entry = item_entry.get("platforms", {}).get(platform, {})
-    return "DONE" if plat_entry.get("status") == "DONE" else "PENDING"
+    st = plat_entry.get("status")
+    return st if st in ("DONE", "FAILED_RETRIABLE", "FAILED_PERMANENT", "RUNNING") else "PENDING"
 
 
 def parse_platforms(raw):
@@ -235,7 +285,6 @@ def print_copy_paste_box(item, yt_url):
     tt_cap = render_caption(item.get("tiktok_caption", ""), yt_url)
     yt_title = render_caption(item.get("yt_title", ""), yt_url)
     yt_desc = render_caption(item.get("yt_description", ""), yt_url)
-    x_cap = render_caption(item.get("x_caption", ""), yt_url)
 
     bar = "=" * 74
     sub = "-" * 74
@@ -250,9 +299,6 @@ def print_copy_paste_box(item, yt_url):
     print(yt_title)
     print("\n[3] YOUTUBE SHORTS DESCRIPTION")
     print(yt_desc)
-    print(sub)
-    print("[4] X (@xtresr) POST")
-    print(x_cap)
     print(f"{bar}\n")
 
 
