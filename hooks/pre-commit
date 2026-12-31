@@ -1,0 +1,65 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -e
+export TMPDIR="$HOME/studio/tmp"
+mkdir -p "$TMPDIR"
+
+STAGED=$(git diff --cached --name-only --diff-filter=ACM)
+[ -z "$STAGED" ] && exit 0
+
+FAIL=0
+BAD_FILES='(^|/)(\.env($|\.)|.*token.*\.json$|.*credentials.*\.json$|.*\.(pem|key|p12)$|id_rsa)'
+SECRET_RX='([g]hp_[A-Za-z0-9]{20,}|[g]ithub_pat_[A-Za-z0-9_]{20,}|[r]pa_[A-Za-z0-9]{16,}|[E]AAG[A-Za-z0-9]{20,}|[A]IzaSy[A-Za-z0-9_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(api[_-]?key|secret|password|token)[[:space:]]*[:=][[:space:]]*["'\''][A-Za-z0-9/+=._-]{16,}["'\''])'
+
+while IFS= read -r f; do
+  [ -z "$f" ] && continue
+  if printf '%s\n' "$f" | grep -Eq "$BAD_FILES"; then
+    echo "BLOCKED [secret file]: $f (add to .gitignore)"
+    FAIL=1
+  fi
+  case "$f" in
+    tests/*|hooks/pre-commit|studio_doctor.sh) ;;
+    *)
+      if git diff --cached -U0 -- "$f" | grep -E '^\+[^+]' | grep -v 'allowlist-secret' | grep -Eq "$SECRET_RX"; then
+        echo "BLOCKED [possible secret]: $f"
+        FAIL=1
+      fi ;;
+  esac
+done <<< "$STAGED"
+
+while IFS= read -r f; do
+  [ -z "$f" ] || [ ! -f "$f" ] && continue
+  case "$f" in
+    *.py)
+      python3 -m py_compile "$f" || { echo "BLOCKED [python syntax]: $f"; FAIL=1; } ;;
+    *.sh)
+      bash -n "$f" || { echo "BLOCKED [bash syntax]: $f"; FAIL=1; } ;;
+    *.json)
+      python3 -m json.tool "$f" >/dev/null 2>&1 || { echo "BLOCKED [invalid JSON]: $f"; FAIL=1; } ;;
+  esac
+done <<< "$STAGED"
+
+if [ "$FAIL" -ne 0 ]; then
+  echo "Pre-commit bouncer blocked commit. Fix above issues first."
+  exit 1
+fi
+echo "Pre-commit bouncer: all staged files clean."
+exit 0
+
+while IFS= read -r f; do
+  [ -z "$f" ] || [ ! -f "$f" ] && continue
+  case "$f" in
+    *.py)
+      python3 -m py_compile "$f" || { echo "BLOCKED [python syntax]: $f"; FAIL=1; } ;;
+    *.sh)
+      bash -n "$f" || { echo "BLOCKED [bash syntax]: $f"; FAIL=1; } ;;
+    *.json)
+      python3 -m json.tool "$f" >/dev/null 2>&1 || { echo "BLOCKED [invalid JSON]: $f"; FAIL=1; } ;;
+  esac
+done <<< "$STAGED"
+
+if [ "$FAIL" -ne 0 ]; then
+  echo "Pre-commit bouncer blocked commit. Fix above issues first."
+  exit 1
+fi
+echo "Pre-commit bouncer: all staged files clean."
+exit 0
