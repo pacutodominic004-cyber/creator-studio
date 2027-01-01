@@ -56,7 +56,7 @@ echo "[6/6] RunPod Active Pod Watch (Prevent Overnight Billing)"
 RP_KEY="${RUNPOD_API_KEY:-}"
 [ -z "$RP_KEY" ] && [ -f "$REPO/.env" ] && RP_KEY=$(grep -E '^RUNPOD_API_KEY=' "$REPO/.env" | head -n 1 | cut -d= -f2- | tr -d "\"'")
 if [ -n "$RP_KEY" ]; then
-  RESP=$(curl -sS --max-time 6 -H "Authorization: Bearer $RP_KEY" "https://rest.runpod.io/v1/pods" 2>/dev/null || true)
+  RESP=$(curl -sS --max-time 6 -H "Authorization: Bearer $RP_KEY" "https://api.runpod.io/v2/pods" 2>/dev/null || true)
   ACTIVE=$(printf '%s' "$RESP" | grep -Eo '"desiredStatus"[[:space:]]*:[[:space:]]*"RUNNING"' | wc -l | tr -d ' ')
   [ "$ACTIVE" -gt 0 ] && warn "$ACTIVE RunPod pod(s) RUNNING right now! Stop if idle." || ok "No active RunPod pods billing"
 else

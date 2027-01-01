@@ -10,7 +10,7 @@ import net_session
 EAT = timezone(timedelta(hours=3))
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_LEDGER = Path.home() / "studio" / "research" / "runpod_spend_ledger.jsonl"
-API_BASE = "https://rest.runpod.io/v1"
+API_BASE = "https://api.runpod.io/v2"
 
 GPU_HOURLY_RATES = {
     "NVIDIA L4": 0.44,
@@ -139,9 +139,10 @@ def summarize_spend(records, daily_warn_usd=5.0, single_warn_usd=2.0):
 
 def _pod_uptime_min(pod, now_utc=None):
     for src in (pod, pod.get("runtime") or {}):
-        if isinstance(src.get("uptimeInSeconds"), (int, float)):
-            return float(src["uptimeInSeconds"]) / 60.0
-    ts = pod.get("lastStartedAt") or pod.get("createdAt")
+        for k in ("uptimeInSeconds", "uptimeSeconds"):
+            if isinstance(src.get(k), (int, float)):
+                return float(src[k]) / 60.0
+    ts = pod.get("lastStartedAt") or pod.get("startedAt") or pod.get("createdAt")
     if ts:
         try:
             started = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
@@ -152,24 +153,41 @@ def _pod_uptime_min(pod, now_utc=None):
     return 0.0
 
 
+def _pod_gpu_name(pod):
+    gpu_obj = pod.get("gpu") if isinstance(pod.get("gpu"), dict) else {}
+    mach = pod.get("machine") if isinstance(pod.get("machine"), dict) else {}
+    return (
+        gpu_obj.get("displayName") or gpu_obj.get("type") or gpu_obj.get("id")
+        or mach.get("gpuDisplayName") or pod.get("gpuTypeId") or "unknown"
+    )
+
+
+def _extract_pods(raw):
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict):
+        for k in ("pods", "data", "items"):
+            if isinstance(raw.get(k), list):
+                return raw[k]
+    return []
+
+
 def sweep_pods(api_key, max_mins=45.0, enforce=False, session=None, ledger_path=DEFAULT_LEDGER):
     if not api_key:
         raise ValueError("RUNPOD_API_KEY not found in env or .env")
     sess = session or net_session.make_studio_session(quiet=True)
-    hdrs = {"Authorization": f"Bearer {api_key}"}
+    hdrs = {"Authorization": f"Bearer {api_key}", "User-Agent": "creator-studio-guard/2.0"}
     resp = net_session.request_with_retry(sess, "GET", f"{API_BASE}/pods", headers=hdrs, deadline=20)
     if net_session.classify_http_status(resp.status_code) != "ok":
         raise RuntimeError(f"RunPod API error HTTP {resp.status_code}: {resp.text[:160]}")
-    raw = resp.json()
-    pods = raw if isinstance(raw, list) else raw.get("pods", [])
+    pods = _extract_pods(resp.json())
     report = {"checked": 0, "over_limit": [], "terminated": [], "dry_run": not enforce}
     for pod in pods:
-        if pod.get("desiredStatus") != "RUNNING":
+        if str(pod.get("status") or pod.get("desiredStatus") or "").upper() != "RUNNING":
             continue
         report["checked"] += 1
         pid, name = pod.get("id", "unknown"), pod.get("name", pod.get("id", "unknown"))
-        gpu = (pod.get("machine") or {}).get("gpuDisplayName") or pod.get("gpuTypeId") or "unknown"
-        mins = round(_pod_uptime_min(pod), 2)
+        gpu, mins = _pod_gpu_name(pod), round(_pod_uptime_min(pod), 2)
         if mins >= float(max_mins):
             report["over_limit"].append({"id": pid, "name": name, "gpu": gpu, "uptime_min": mins})
             if enforce:
