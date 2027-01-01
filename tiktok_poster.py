@@ -103,7 +103,7 @@ def upload_video(tt, path, direct=False, title="", privacy="SELF_ONLY", session=
         chunk_size, total_chunks = size, 1
     else:
         chunk_size = 10 * 1024 * 1024
-        total_chunks = math.ceil(size / chunk_size)
+        total_chunks = size // chunk_size
 
     src = {"source": "FILE_UPLOAD", "video_size": size, "chunk_size": chunk_size, "total_chunk_count": total_chunks}
     if direct:
@@ -123,7 +123,7 @@ def upload_video(tt, path, direct=False, title="", privacy="SELF_ONLY", session=
 
     with open(path, "rb") as f:
         for i in range(total_chunks):
-            chunk = f.read(chunk_size)
+            chunk = f.read() if i == total_chunks - 1 else f.read(chunk_size)
             start = i * chunk_size
             end = start + len(chunk) - 1
             r = request_with_retry(

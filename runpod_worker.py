@@ -829,7 +829,7 @@ def run_images_mode(args, reporter: StatusReporter, work_root: str) -> None:
             sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir",
             "-c", c_path,
             "diffusers==0.36.0",
-            "transformers>=4.51.0,<5.0.0",
+            "transformers==4.51.3",
             "accelerate>=1.2.0,<1.16.0",
             "huggingface_hub>=0.34.0,<1.0.0",
             "hf_transfer", "safetensors", "sentencepiece", "pillow",
@@ -871,6 +871,9 @@ def run_images_mode(args, reporter: StatusReporter, work_root: str) -> None:
 
             _F.scaled_dot_product_attention = _compat_sdpa
 
+        if subprocess.run([sys.executable, "-c", "import torchvision"], capture_output=True).returncode != 0:
+            log("-> Broken torchvision ABI detected; removing torchvision for clean Z-Image load")
+            subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "torchvision"], check=False)
         from diffusers import ZImagePipeline
         pipe = ZImagePipeline.from_pretrained(
             model_id,

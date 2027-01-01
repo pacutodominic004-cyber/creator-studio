@@ -118,6 +118,12 @@ def ensure_video_deps(need_ltx: bool, work_dir: Path) -> None:
     os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 
     # Fast pre-flight verification before downloading multi-GB model weights
+    import importlib, importlib.util
+    if importlib.util.find_spec("torchvision") is not None:
+        if subprocess.run([sys.executable, "-c", "import torch, torchvision; _ = torch.ops.torchvision.nms"], capture_output=True).returncode != 0:
+            log("Broken torchvision ABI detected; removing torchvision for clean Wan 2.2 load...")
+            subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "torchvision"], check=False)
+            importlib.invalidate_caches()
     import torch
     import diffusers
     if not torch.cuda.is_available():
