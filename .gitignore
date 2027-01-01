@@ -11,3 +11,4 @@ release_state.json
 *.bak*
 
 .pytest_cache/
+_archive/
